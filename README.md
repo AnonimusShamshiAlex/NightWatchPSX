@@ -2,6 +2,8 @@
 
 ![Image description](1.jpg)
 
+https://mega.nz/file/rq4C0boD#sMci4PpnOXe-C_Voo1JyYIuTrCS4f4Bv7aeo8efV-0s  ZIP
+
 # NIGHTWATCH PSX — инди-хоррор в стиле PS1 (C++ / raylib)
 
 Выживи 10 дней в квартире после ядерного взрыва. Открывай дверь только людям, фотографируй аномалии, веди блог.
