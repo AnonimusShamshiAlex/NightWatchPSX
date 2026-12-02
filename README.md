@@ -1,6 +1,6 @@
 ![Image description](photo_2026-11-30_12-26-27.jpg)
 
-![Image description](photo_2026-12-01_05-16-21(5).jpg)
+![Image description](1.jpg)
 
 # NIGHTWATCH PSX — инди-хоррор в стиле PS1 (C++ / raylib)
 
@@ -14,6 +14,14 @@
 
 Библиотека raylib 5.5 уже лежит в `libs/raylib` — ничего устанавливать не нужно.
 В архиве также лежит готовый `NightWatch_PSX.exe`.
+
+# Screenshot
+
+![Image description](3.jpg)
+
+![Image description](4.jpg)
+
+![Image description](5.jpg)
 
 ## Управление
 | Клавиша | Действие |
