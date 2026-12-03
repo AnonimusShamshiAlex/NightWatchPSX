@@ -1,4 +1,5 @@
-Я добавил в свою игру полноценный онлайн-режим
+Я добавил в свою игру полноценный онлайн-режим / 
+I've added a full-fledged online mode to my game
 
 ![Image description](12.webp)
 
