@@ -1,8 +1,8 @@
 Я добавил в свою игру полноценный онлайн-режим
 
-![Image description](12.jpg)
+![Image description](12.webp)
 
-![Image description](13.jpg)
+![Image description](13.webp)
 
 Скачать
 https://mega.nz/file/O2pQkCxR#rRPIBWAJvx3ThdGbkz0ETJUOMAk5tnoOwsmn8Q1VG9M
