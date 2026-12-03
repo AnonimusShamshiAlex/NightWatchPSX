@@ -13,6 +13,9 @@
 #include <cstring>
 #include <ctime>
 #include <algorithm>
+#include <map>
+#include "net.h"
+#include "hostsrv.h"
 
 // ----------------------------------------------------------------------------
 //  Settings
@@ -411,7 +414,7 @@ static int roomOf(float x, float z)
 // ----------------------------------------------------------------------------
 //  Game data
 // ----------------------------------------------------------------------------
-enum State { ST_MENU, ST_INTRO, ST_PLAY, ST_DOOR, ST_PC, ST_NIGHT, ST_OVER, ST_END, ST_PAUSE, ST_SHOP, ST_SETTINGS, ST_MCUI };
+enum State { ST_MENU, ST_INTRO, ST_PLAY, ST_DOOR, ST_PC, ST_NIGHT, ST_OVER, ST_END, ST_PAUSE, ST_SHOP, ST_SETTINGS, ST_MCUI, ST_ONLINE };
 enum AType { A_SHADOW = 0, A_HAND = 1, A_FRIDGE = 2, A_CAR = 3 };
 static const char* ANAME[] = { "Тёмный силуэт с красными глазами", "Кровавый отпечаток ладони", "Холодильник, открывшийся сам", "Пустая машина с горящими фарами" };
 
@@ -521,8 +524,19 @@ static int hp = 100, money = 150, rations = 4;
 static bool gunUp = false, rainOn = true, nightWarned = false;
 static Vector3 vel = { 0, 0, 0 }, dashDir = { 0, 0, 1 };
 static float stam = 100, dashT = 0, dashCd = 0, hitMark = 0, hordeT = 20, groanT = 3, mouseSens = 1.0f, fovBase = 65.0f, masterVol = 1.0f;
-static bool stamLock = false, invertY = false, questDone[10];
+static bool stamLock = false, invertY = false, questDone[13];
 static State settingsFrom = ST_MENU;
+
+// ---- online (multiplayer) ----
+static bool online = false, mcOnlineWorld = false, mcFromNet = false, chatOpen = false;
+static std::string oName = "Игрок", oHost = "127.0.0.1:7777", oAddr, oSrvName = "Мой сервер", oMsg, chatBuf;
+static int oMode = 0, oField = 0;                 // oMode: 0 выбор, 1 подключиться, 2 создать сервер
+static bool oHosting = false, oHostWait = false;  // сервер запущен внутри этой игры
+static int menuSel = 0;
+static bool metFriend = false; static int netBlocks = 0, chatSent = 0;   // для онлайн-квестов
+// ключ "общего мира": игроки видят друг друга только если ключи совпадают (-1 = личная квартира)
+static int netKey() { return (int)loc * 1000 + (loc == L_REALM ? realmIdx : 0); }   // каждый мир (и квартира, и лестница) — общий: игроки видят друг друга
+static int lastHitBy = -1; static float lastHitT = 0, invulnT = 0;   // PvP: кто ударил последним, защита после возрождения
 static int setRow = 0;
 static float reloadT = 0, fireCd = 0, muzzle = 0, hurtT = 0, blackT = 0, recoil = 0, alarmT = 8, boomT = 25, stepT = 0;
 static int stepSeq = 0;
@@ -569,7 +583,8 @@ static void resetGame()
     mcReady = false; hasKey = false; sawBomb = false; farmInit = false; vegDone = 0; sheepDone = 0; cityPhase = 0; cityT = 0; cityFlash = 0; sirenOn = false;
     for (auto& pl : plots) { pl.state = 0; pl.t = 0; }
     hp = 100; money = 150; rations = 4; initWeapons(); initPicks(); gunUp = false; loc = L_FLAT; realmIdx = 0; realmMax = -1; kills = 0; totalKills = 0; stam = 100; vel = Vector3{ 0, 0, 0 };
-    for (int q = 0; q < 10; q++) questDone[q] = false;
+    for (int q = 0; q < 13; q++) questDone[q] = false;
+    metFriend = false; netBlocks = 0; chatSent = 0;
     loc = L_FLAT; floorNo = 7; npcs.clear(); blackT = 0; hurtT = 0; reloadT = 0;
     day = 1; sanity = MAX_SANITY; inside.clear(); photos.clear(); reports = 0; followers = 0; totalPhotos = 0;
     pos = Vector3{ 0, 1.6f, 1.5f }; yaw = 0; pitch = 0; camUp = false; firstAnomHint = false;
@@ -799,6 +814,25 @@ static void damageNpc(Npc& n, float dmg)
     }
 }
 
+// Луч против других игроков (голова / торс / ноги). Возвращает id игрока или -1.
+static int pvpHitScan(Vector3 o, Vector3 d, float range, float* ttOut, bool* head)
+{
+    int best = -1; float bt = 1e9f; bool bh = false; int mk = netKey();
+    if (!online || net::status() != net::ONLINE) return -1;
+    static const float OFF[3] = { 0.06f, -0.47f, -1.22f }, RAD[3] = { 0.30f, 0.45f, 0.34f };
+    for (auto& p : net::players()) {
+        if (p.key != mk) continue;
+        for (int k = 0; k < 3; k++) {
+            Vector3 v = { p.x - o.x, p.y + OFF[k] - o.y, p.z - o.z };
+            float tt = Vector3DotProduct(v, d);
+            if (tt < 0.3f || tt > range || tt >= bt) continue;
+            if (Vector3Length(Vector3Subtract(v, Vector3Scale(d, tt))) < RAD[k]) { bt = tt; best = p.id; bh = (k == 0); }
+        }
+    }
+    if (best >= 0) { if (ttOut) *ttOut = bt; if (head) *head = bh; }
+    return best;
+}
+
 static void mcGunPellet(Vector3 d, const Weapon& w);
 static void fireWeapon()
 {
@@ -809,8 +843,11 @@ static void fireWeapon()
     Vector3 f = fwdVec(), up = { 0, 1, 0 };
     Vector3 r = Vector3Normalize(Vector3CrossProduct(f, up));
     Vector3 u = Vector3CrossProduct(r, f);
+    std::map<int, float> pvpDmg;   // урон по игрокам за этот выстрел (дробь — суммой)
     for (int p = 0; p < w.pellets; p++) {
         Vector3 d = Vector3Normalize(Vector3Add(f, Vector3Add(Vector3Scale(r, (frand() - 0.5f) * w.spread * 2), Vector3Scale(u, (frand() - 0.5f) * w.spread * 2))));
+        { float ptt = 0; bool hd = false; int pid = pvpHitScan(pos, d, w.range, &ptt, &hd);
+          if (pid >= 0) { pvpDmg[pid] += w.dmg * Clamp(1.3f - ptt / w.range, 0.25f, 1.0f) * 0.7f * (hd ? 1.5f : 1.0f); hitMark = 0.15f; continue; } }
         if (loc == L_MC) { mcGunPellet(d, w); continue; }
         std::vector<std::pair<float, int>> hits;
         for (size_t i = 0; i < npcs.size(); i++) {
@@ -827,6 +864,7 @@ static void fireWeapon()
         int maxh = w.pierce ? 4 : 1;
         for (int k = 0; k < (int)hits.size() && k < maxh; k++) damageNpc(npcs[hits[k].second], w.dmg * Clamp(1.3f - hits[k].first / w.range, 0.25f, 1.0f) * powf(0.75f, (float)k));
     }
+    for (auto& pd : pvpDmg) net::sendHit(pd.first, (int)(pd.second + 0.5f));
     for (auto& n : npcs) if (n.hostile && !n.dead && Vector2Distance(Vector2{ n.x, n.z }, Vector2{ pos.x, pos.z }) < 45.0f) n.aggro = true;
 }
 
@@ -1140,13 +1178,20 @@ static void mcSet(int x, int y, int z, int b)
     MCB[mcIdx(x, y, z)] = (unsigned char)b;
     if (isSpecial(b)) specials.push_back(Sp{ x, y, z });
     mcDirty(x, z);
+    if (mcOnlineWorld && !mcFromNet) { net::sendBlock(x, y, z, b); netBlocks++; }
+}
+static void applyNetEdits()
+{
+    auto& v = net::edits(); mcFromNet = true;
+    for (auto& e : v) mcSet(e.x, e.y, e.z, e.b);
+    mcFromNet = false; v.clear();
 }
 static void mcRebuildSpecials() { specials.clear(); for (int y = 0; y < MH; y++) for (int z = 0; z < MD; z++) for (int x = 0; x < MW; x++) if (isSpecial(MCB[mcIdx(x, y, z)])) specials.push_back(Sp{ x, y, z }); }
 
 // ---- generation ----
 static void mcGenerate()
 {
-    mcSeed = (unsigned)time(NULL) & 0xFFFFFF;
+    mcSeed = mcOnlineWorld ? net::seed() : ((unsigned)time(NULL) & 0xFFFFFF);
     memset(MCB, 0, sizeof(MCB));
     for (int x = 0; x < MW; x++) for (int z = 0; z < MD; z++) {
         int h = (int)(24 + 14 * (fbm2(x * 0.018f, z * 0.018f) - 0.5f) * 2 + 4 * (vn2(x * 0.07f, z * 0.07f) - 0.5f));
@@ -1198,6 +1243,7 @@ static void mcGenerate()
 
 static bool mcSave()
 {
+    if (mcOnlineWorld) return false;   // онлайн-мир принадлежит серверу, личное сохранение не трогаем
     FILE* f = fopen("mcworld.sav", "wb"); if (!f) return false;
     int ver = 2; int nc = (int)chests.size();
     fwrite(&ver, 4, 1, f); fwrite(MCB, 1, sizeof(MCB), f); fwrite(inv, sizeof(inv), 1, f); fwrite(&nc, 4, 1, f);
@@ -1388,7 +1434,9 @@ static void mcEnter()
 {
     if (!mcReady) {
         initBlocks(); initRecipes();
-        if (!mcLoad()) mcGenerate();
+        mcOnlineWorld = online;
+        if (mcOnlineWorld) { mcGenerate(); applyNetEdits(); }
+        else if (!mcLoad()) mcGenerate();
         mcRebuildSpecials();
         for (int cx = 0; cx < 8; cx++) for (int cz = 0; cz < 8; cz++) { chunkLoaded[cx][cz] = false; mcBuildChunk(cx, cz); }
         mobs.clear();
@@ -1437,6 +1485,11 @@ static void mcUpdateWorld(float dt, bool sprinting)
         // attack mob
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && atkCd <= 0) {
             float tt; int mi = mcMobRay(eye, f, 3.6f, &tt);
+            { float pt = 0; bool hd = false; int pid = pvpHitScan(eye, f, 3.6f, &pt, &hd);
+              if (pid >= 0 && (mi < 0 || pt < tt) && (!tgtHit || pt < bdist)) {
+                  int ty, ti; float dmg = 3.0f; if (toolOf(hs.id, ty, ti)) { static const float D[5] = { 6.0f, 8.0f, 5.0f, 10.0f, 4.0f }; dmg = D[ty] + ti * 2.0f; }
+                  net::sendHit(pid, (int)(dmg + 0.5f)); hitMark = 0.2f; atkCd = 0.45f; PlaySound(sShutter); mi = -1;
+              } }
             if (mi >= 0 && (!tgtHit || tt < bdist)) {
                 int ty, ti; float dmg = 1.0f; if (toolOf(hs.id, ty, ti)) { static const float D[5] = { 2.5f, 3.5f, 2.0f, 4.0f, 1.5f }; dmg = D[ty] + ti * (ty == 3 ? 1.0f : 0.8f) + (ty == 3 ? 0 : 0); }
                 mcHurtMob(mi, dmg, eye); atkCd = 0.45f; PlaySound(sShutter);
@@ -1648,27 +1701,29 @@ static void updateRealm(float dt)
     }
 }
 // ---- quests ----
-static const char* QN[10] = { "Репортёр", "Фермер", "Свидетель", "Охотник", "Арсенал", "Вечный путь I", "Вечный путь II", "Мясник", "Фотограф", "Выживший" };
-static const char* QD[10] = { "Опубликуйте 3 репортажа в блоге", "Откройте древний портал в мире кубов (5 алмазов)", "Увидьте атомный взрыв в городе до катастрофы", "Убейте 30 врагов", "Соберите 5 видов оружия", "Дойдите до 4-го мира на бесконечной дороге", "Дойдите до 8-го мира на дороге", "Убейте 200 врагов", "Сфотографируйте 5 аномалий", "Доживите до 5-го дня" };
-static const int QG[10] = { 3, 1, 1, 30, 5, 4, 8, 200, 5, 5 };
-static const char* QR[10] = { "+80 руб.", "+100 руб.", "+50 руб. и аптечка", "+патроны", "+патроны к винтовке", "+150 руб.", "+400 руб.", "+500 руб.", "+100 руб.", "+120 руб." };
+static const char* QN[13] = { "Репортёр", "Фермер", "Свидетель", "Охотник", "Арсенал", "Вечный путь I", "Вечный путь II", "Мясник", "Фотограф", "Выживший", "Сосед", "Строитель", "Болтун" };
+static const char* QD[13] = { "Опубликуйте 3 репортажа в блоге", "Откройте древний портал в мире кубов (5 алмазов)", "Увидьте атомный взрыв в городе до катастрофы", "Убейте 30 врагов", "Соберите 5 видов оружия", "Дойдите до 4-го мира на бесконечной дороге", "Дойдите до 8-го мира на дороге", "Убейте 200 врагов", "Сфотографируйте 5 аномалий", "Доживите до 5-го дня", "(онлайн) Встретьте друга в общем мире", "(онлайн) Поставьте или сломайте 100 блоков в общем мире кубов", "(онлайн) Отправьте 10 сообщений в чат (T)" };
+static const int QG[13] = { 3, 1, 1, 30, 5, 4, 8, 200, 5, 5, 1, 100, 10 };
+static const char* QR[13] = { "+80 руб.", "+100 руб.", "+50 руб. и аптечка", "+патроны", "+патроны к винтовке", "+150 руб.", "+400 руб.", "+500 руб.", "+100 руб.", "+120 руб.", "+150 руб.", "+200 руб.", "+100 руб." };
 static int questProg(int i)
 {
     switch (i) {
     case 0: return reports; case 1: return hasKey ? 1 : 0; case 2: return sawBomb ? 1 : 0; case 3: return totalKills;
     case 4: { int c = 0; for (int k = 0; k < 7; k++) c += hasW[k] ? 1 : 0; return c; }
     case 5: case 6: return realmMax + 1; case 7: return totalKills; case 8: return totalPhotos; case 9: return day;
+    case 10: return metFriend ? 1 : 0; case 11: return netBlocks; case 12: return chatSent;
     }
     return 0;
 }
 static void checkQuests()
 {
-    for (int i = 0; i < 10; i++) if (!questDone[i] && questProg(i) >= QG[i]) {
+    for (int i = 0; i < 13; i++) if (!questDone[i] && questProg(i) >= QG[i]) {
         questDone[i] = true; PlaySound(sCoin);
         switch (i) {
         case 0: money += 80; break; case 1: money += 100; break; case 2: money += 50; hp = std::min(100, hp + 40); break;
         case 3: ammoRes[1] += 8; ammoRes[0] += 30; break; case 4: ammoRes[2] += 60; break; case 5: money += 150; break;
         case 6: money += 400; break; case 7: money += 500; break; case 8: money += 100; break; case 9: money += 120; break;
+        case 10: money += 150; break; case 11: money += 200; break; case 12: money += 100; break;
         }
         notify(std::string("Квест выполнен: «") + QN[i] + "» — " + QR[i], 6.0f);
     }
@@ -2452,6 +2507,39 @@ static void drawShop(float t)
     drawPerson(123.5f, -3.0f, 123.5f, 3.0f, sl, t);
 }
 
+struct RPs { int id; float x, y, z, yaw; };
+static std::vector<RPs> rpSm;
+static void drawRemotePlayers(float t)
+{
+    if (!online || net::status() != net::ONLINE) return;
+    int mk = netKey(); if (mk < 0) return;
+    float dt = GetFrameTime(), k = fminf(1.0f, dt * 12.0f);
+    for (auto& p : net::players()) {
+        if (p.key != mk) continue;
+        RPs* r = nullptr; for (auto& q : rpSm) if (q.id == p.id) r = &q;
+        if (!r) { rpSm.push_back(RPs{ p.id, p.x, p.y, p.z, p.yaw }); r = &rpSm.back(); }
+        float dist = hypotf(p.x - r->x, p.z - r->z);
+        r->x += (p.x - r->x) * k; r->y += (p.y - r->y) * k; r->z += (p.z - r->z) * k;
+        float dy = p.yaw - r->yaw; while (dy > PI) dy -= 2 * PI; while (dy < -PI) dy += 2 * PI; r->yaw += dy * k;
+        float feet = r->y - 1.62f;
+        Color sh = SHIRT[p.id % 5], hr = HAIR[(p.id * 3) % 5], sk = SKIN[(p.id * 7) % 5];
+        float sw = dist > 0.04f ? sinf(t * 9.0f + p.id) * 0.25f : 0.0f;
+        rlPushMatrix();
+        rlTranslatef(r->x, feet, r->z);
+        rlRotatef((PI - r->yaw) * RAD2DEG, 0, 1, 0);
+        DrawCube(Vector3{ -0.1f, 0.4f, sw * 0.4f }, 0.16f, 0.8f, 0.2f, Col(40, 45, 70, M_PLAIN));
+        DrawCube(Vector3{ 0.1f, 0.4f, -sw * 0.4f }, 0.16f, 0.8f, 0.2f, Col(40, 45, 70, M_PLAIN));
+        DrawCube(Vector3{ 0, 1.15f, 0 }, 0.5f, 0.7f, 0.26f, Col(sh.r, sh.g, sh.b, M_PLAIN));
+        DrawCube(Vector3{ -0.33f, 1.1f, -sw * 0.3f }, 0.12f, 0.65f, 0.14f, Col(sh.r, sh.g, sh.b, M_PLAIN));
+        DrawCube(Vector3{ 0.33f, 1.1f, sw * 0.3f }, 0.12f, 0.65f, 0.14f, Col(sh.r, sh.g, sh.b, M_PLAIN));
+        DrawCube(Vector3{ 0, 1.68f, 0 }, 0.3f, 0.3f, 0.3f, Col(sk.r, sk.g, sk.b, M_PLAIN));
+        DrawCube(Vector3{ 0, 1.86f, -0.02f }, 0.32f, 0.1f, 0.32f, Col(hr.r, hr.g, hr.b, M_PLAIN));
+        if (p.flags & 1) DrawCube(Vector3{ 0, 1.4f, 0.28f }, 0.2f, 0.14f, 0.12f, Col(25, 25, 28, M_PLAIN));      // у друга камера в руках
+        if (p.flags & 2) DrawCube(Vector3{ 0.22f, 1.25f, 0.35f }, 0.08f, 0.1f, 0.55f, Col(30, 30, 34, M_PLAIN)); // у друга оружие
+        rlPopMatrix();
+    }
+}
+
 static void drawWorld(float t)
 {
     switch (loc) {
@@ -2469,6 +2557,7 @@ static void drawWorld(float t)
     case L_REALM: drawRealm(t); break;
     case L_MC: drawMC(t); break;
     }
+    drawRemotePlayers(t);
 }
 
 // ----------------------------------------------------------------------------
@@ -2644,7 +2733,7 @@ static void drawHUD(int sw, int sh, float fs)
             DrawRectangle((int)(16 + fs * 4.6f + i * fs * 0.9f), (int)(12 + fs * 1.6f), (int)(fs * 0.7f), (int)(fs * 0.7f), c);
         }
         T(TextFormat("Гостей в квартире: %d   (к ночи нужно минимум %d живых)", (int)inside.size(), needGuests(day)), 16, 12 + fs * 2.8f, fs * 0.75f, Col(180, 180, 170));
-        T(TextFormat("Снимков: %d   Репортажей: %d", (int)photos.size(), reports), sw - 16 - fs * 11.5f, 12, fs * 0.85f, Col(180, 180, 170));
+        { const char* ss = TextFormat("Снимков: %d   Репортажей: %d", (int)photos.size(), reports); T(ss, sw - 16 - MeasureTextEx(font, ss, fs * 0.85f, 1).x, 12, fs * 0.85f, Col(180, 180, 170)); }
         if (!waiting.empty()) T("Кто-то стучит в дверь…", sw / 2 - fs * 5, sh - fs * 5.2f, fs * 0.95f, Col(230, 120, 100));
         if (msgT > 0) {
             float w = sw * 0.7f; float h = TW(msg, 0, 0, w, fs, WHITE, false);
@@ -2869,6 +2958,124 @@ static void computePrompt()
     }
 }
 
+// ----------------------------------------------------------------------------
+//  Online: сессия, чат, имена над игроками
+// ----------------------------------------------------------------------------
+static std::string cfgLine(FILE* f) { char a[200] = { 0 }; if (!fgets(a, sizeof a, f)) return ""; std::string s = a; while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back(); return s; }
+static void loadOnlineCfg()
+{
+    FILE* f = fopen("online.cfg", "r"); if (!f) return;
+    std::string a = cfgLine(f), b = cfgLine(f), c = cfgLine(f), d = cfgLine(f);
+    if (!a.empty()) oName = a; if (!b.empty()) oAddr = b; if (!c.empty()) oSrvName = c; (void)d;
+    fclose(f);
+}
+static void saveOnlineCfg() { FILE* f = fopen("online.cfg", "w"); if (f) { fprintf(f, "%s\n%s\n%s\n\n", oName.c_str(), oAddr.c_str(), oSrvName.c_str()); fclose(f); } }
+static void popUtf8(std::string& s) { while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back(); if (!s.empty()) s.pop_back(); }
+static bool okChar(int cp) { return cp >= 32 && (cp < 127 || (cp >= 0x410 && cp <= 0x44F) || cp == 0x401 || cp == 0x451); }
+static void startOnline()
+{
+    online = true; mcOnlineWorld = false; chatOpen = false; rpSm.clear();
+    resetGame();                      // новая игра; мир кубов будет общим (seed и правки с сервера)
+    st = ST_PLAY; DisableCursor();
+    notify("Вы в сети. T — чат. Друзей видно в общих мирах: улица, магазин, порталы, мир кубов. Квартира у каждого своя.", 9);
+}
+static void leaveOnline()
+{
+    net::disconnect(); online = false; chatOpen = false; rpSm.clear();
+    if (oHosting || oHostWait) { hostsrv::stop(); oHosting = oHostWait = false; }
+    if (mcOnlineWorld) { mcOnlineWorld = false; mcReady = false; }
+}
+// Поля формы: режим 1 — [ник, адрес]; режим 2 — [название сервера, ник]
+static int formFields(std::string** f, const char** lab, size_t* lim)
+{
+    if (oMode == 1) { f[0] = &oName; f[1] = &oAddr; lab[0] = "Ваш ник"; lab[1] = "Адрес сервера (например bore.pub:12345 или 203.0.113.7:7777)  —  Ctrl+V вставить"; lim[0] = 16; lim[1] = 60; return 2; }
+    f[0] = &oSrvName; f[1] = &oName;
+    lab[0] = "Название сервера"; lab[1] = "Ваш ник";
+    lim[0] = 24; lim[1] = 16; return 2;
+}
+static void connectTo(const std::string& addr)
+{
+    std::string host = addr; int port = 7777; oHost = addr;
+    while (!host.empty() && host.back() == ' ') host.pop_back();
+    size_t c = host.rfind(':');
+    if (c != std::string::npos) { int pv = atoi(host.c_str() + c + 1); if (pv > 0 && pv < 65536) port = pv; host = host.substr(0, c); }
+    if (host.empty()) { oMsg = "Введите адрес сервера: внешний IP и порт, например 203.0.113.7:7777"; return; }
+    if (oName.empty()) oName = "Игрок";
+    oMsg.clear(); saveOnlineCfg(); net::connectTo(host, port, oName, "");
+}
+static void createServer()
+{
+    if (oName.empty()) oName = "Игрок";
+    if (oSrvName.empty()) oSrvName = "Мой сервер";
+    oMsg.clear(); saveOnlineCfg();
+    hostsrv::start(7777, oSrvName.c_str()); oHostWait = true;
+}
+static void chatUpdate()
+{
+    for (int cp; (cp = GetCharPressed()) > 0;) { if (okChar(cp) && chatBuf.size() < 150) { int n = 0; const char* u = CodepointToUTF8(cp, &n); chatBuf.append(u, n); } }
+    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) popUtf8(chatBuf);
+    if (IsKeyPressed(KEY_ENTER)) { if (!chatBuf.empty()) { net::sendChat(chatBuf); chatSent++; } chatBuf.clear(); chatOpen = false; }
+    if (IsKeyPressed(KEY_ESCAPE)) { chatBuf.clear(); chatOpen = false; }
+}
+static void drawOnlineUI(int sw, int sh, float fs, Camera3D cam)
+{
+    if (!online || net::status() != net::ONLINE) return;
+    if (st == ST_PLAY) {
+        // имена над головами друзей
+        int mk = netKey(); float scale = fminf((float)sw / RW, (float)sh / RH); float ox = (sw - RW * scale) / 2, oy = (sh - RH * scale) / 2;
+        Vector3 fw = fwdVec();
+        if (mk >= 0) for (auto& r : rpSm) {
+            const net::Player* pl = nullptr; for (auto& q : net::players()) if (q.id == r.id) pl = &q;
+            if (!pl || pl->key != mk) continue;
+            Vector3 head = { r.x, r.y - 1.62f + 2.15f, r.z };
+            Vector3 d = Vector3Subtract(head, pos); float dist = Vector3Length(d);
+            if (dist < 0.5f || dist > 60.0f || Vector3DotProduct(d, fw) <= 0) continue;
+            Vector2 sp = GetWorldToScreenEx(head, cam, RW, RH);
+            float x = ox + sp.x * scale, y = oy + sp.y * scale;
+            float w = MeasureTextEx(font, pl->name.c_str(), fs * 0.8f, 1).x;
+            T(pl->name, x - w / 2, y - fs * 0.9f, fs * 0.8f, Col(255, 235, 150));
+            { float bw = fs * 3.0f, hpf = Clamp(((pl->flags >> 8) & 31) / 20.0f, 0.0f, 1.0f);
+              DrawRectangle((int)(x - bw / 2), (int)(y + fs * 0.05f), (int)bw, (int)(fs * 0.3f), Col(0, 0, 0, 170));
+              DrawRectangle((int)(x - bw / 2 + 1), (int)(y + fs * 0.05f + 1), (int)((bw - 2) * hpf), (int)(fs * 0.3f - 2), hpf > 0.5f ? Col(90, 200, 90) : (hpf > 0.25f ? Col(230, 190, 60) : Col(220, 60, 50))); }
+        }
+        {   // верх по центру: статус; справа: панель сервера (не залезает на HUD слева)
+            const char* on = TextFormat("ОНЛАЙН · игроков: %d    T — чат", (int)net::players().size() + 1);
+            T(on, sw / 2.0f - MeasureTextEx(font, on, fs * 0.85f, 1).x / 2, 8, fs * 0.85f, Col(120, 220, 130));
+        }
+        if (oHosting) {
+            const char* ad = hostsrv::address(); const char* inf = hostsrv::info(); const char* alt = hostsrv::alt();
+            float pw = sw * 0.47f, px = sw - pw - 12, py = 8 + fs * 1.45f, pad = 8;
+            std::string l1 = ad[0] ? std::string("Адрес: ") + ad + "   (F4 — копировать)" : (strstr(inf, "недоступ") ? std::string("Сервер «") + oSrvName + "» запущен, но из интернета не виден" : std::string("Сервер «") + oSrvName + "»: подбираю способ подключения...");
+            float h = fs * 1.1f;
+            if (inf[0]) h += TW(inf, 0, 0, pw - pad * 2, fs * 0.68f, WHITE, false);
+            if (alt[0]) h += TW(alt, 0, 0, pw - pad * 2, fs * 0.62f, WHITE, false);
+            DrawRectangle((int)px, (int)py, (int)pw, (int)(h + pad * 2), Col(0, 0, 0, 205));
+            float yy = py + pad;
+            T(l1, px + pad, yy, fs * 0.85f, ad[0] ? Col(255, 235, 150) : Col(200, 200, 190)); yy += fs * 1.1f;
+            bool bad = !ad[0] && strstr(inf, "недоступ") != nullptr;
+            if (inf[0]) yy += TW(inf, px + pad, yy, pw - pad * 2, fs * 0.68f, bad ? Col(240, 130, 110) : Col(200, 200, 190));
+            if (alt[0]) TW(alt, px + pad, yy, pw - pad * 2, fs * 0.62f, Col(150, 200, 230));
+            if (IsKeyPressed(KEY_F4) && ad[0]) { SetClipboardText(ad); notify("Адрес сервера скопирован", 3); }
+            if (IsKeyPressed(KEY_F6)) { hostsrv::retryWithTunnel(); notify("Ищу туннель для подключения друзей...", 4); }
+        }
+    }
+    // чат
+    auto& ch = net::chat(); double tn = net::now();
+    int shown = chatOpen ? 10 : 7; float y = sh * 0.62f - fs * 1.0f * shown;
+    int start = std::max(0, (int)ch.size() - shown);
+    for (int i = start; i < (int)ch.size(); i++) {
+        double age = tn - ch[i].t; if (!chatOpen && age > 14.0) continue;
+        int a = chatOpen ? 255 : (int)(255 * Clamp((float)(14.0 - age) / 3.0f, 0.0f, 1.0f));
+        std::string line = ch[i].sys ? ch[i].text : ch[i].who + ": " + ch[i].text;
+        T(line, 16, y, fs * 0.8f, ch[i].sys ? Col(200, 190, 120, a) : Col(225, 225, 215, a)); y += fs * 1.0f;
+    }
+    if (chatOpen) {
+        DrawRectangle(12, (int)(sh * 0.62f), (int)(sw * 0.6f), (int)(fs * 1.5f), Col(0, 0, 0, 190));
+        T(std::string("> ") + chatBuf + (fmodf((float)GetTime(), 1.0f) < 0.5f ? "_" : ""), 20, sh * 0.62f + fs * 0.25f, fs * 0.9f, WHITE);
+        T("Enter — отправить   Esc — отмена   /who — список игроков", 16, sh * 0.62f + fs * 1.7f, fs * 0.65f, Col(140, 140, 130));
+    }
+}
+
 int main()
 {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
@@ -2881,7 +3088,7 @@ int main()
     ChangeDirectory(GetApplicationDirectory());
     rngState ^= (unsigned)time(NULL); SetRandomSeed((unsigned)time(NULL));
     InitAudioDevice();
-    loadSettings(); SetMasterVolume(masterVol);
+    loadSettings(); SetMasterVolume(masterVol); loadOnlineCfg();
 
     // font with Cyrillic
     {
@@ -2889,7 +3096,7 @@ int main()
         for (int c = 32; c < 127; c++) cp.push_back(c);
         for (int c = 0x410; c <= 0x44F; c++) cp.push_back(c);
         cp.push_back(0x401); cp.push_back(0x451);
-        int extra[] = { 0x2026, 0x2014, 0x2013, 0xAB, 0xBB, 0x2116, 0x2265 };
+        int extra[] = { 0x2026, 0x2014, 0x2013, 0xAB, 0xBB, 0x2116, 0x2265, 0xB7, 0x2190, 0x2191, 0x2192, 0x2193 };
         for (int c : extra) cp.push_back(c);
         font = LoadFontEx("assets/font.ttf", 40, cp.data(), (int)cp.size());
         if (font.texture.id == 0) font = GetFontDefault();
@@ -2932,6 +3139,26 @@ int main()
         float fs = sh / 30.0f;
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
 
+        // ---------- network ----------
+        if (st == ST_MENU && (online || mcOnlineWorld)) leaveOnline();
+        if (online || st == ST_ONLINE) net::update();
+        if (online) {
+            if (net::status() != net::ONLINE) {   // связь потеряна: продолжаем офлайн, общий мир больше не сохраняется
+                online = false; chatOpen = false; rpSm.clear();
+                notify(std::string("Связь с сервером потеряна (") + net::error() + "). Вы играете офлайн.", 9.0f);
+            } else {
+                if (mcReady && mcOnlineWorld) applyNetEdits();
+                { int mk = netKey(); if (mk >= 0) for (auto& q : net::players()) if (q.key == mk) metFriend = true; }
+                { float fdt = GetFrameTime(); invulnT = fmaxf(0, invulnT - fdt); lastHitT = fmaxf(0, lastHitT - fdt); }
+                for (auto& h : net::hurts()) {   // нас ранили другие игроки
+                    if (invulnT > 0 || st != ST_PLAY) continue;
+                    hp -= h.dmg; hurtT = 0.45f; PlaySound(sHurt); lastHitBy = h.from; lastHitT = 12.0f;
+                }
+                net::hurts().clear();
+                net::sendPos(netKey(), pos.x, pos.y, pos.z, yaw, pitch, (camUp ? 1 : 0) | (gunUp ? 2 : 0) | ((int)Clamp(hp / 5.0f, 0.0f, 20.0f) << 8));
+            }
+        }
+
         // ---------- ambient audio (always) ----------
         static bool musStarted = false;
         if (!musStarted && st != ST_MENU) { PlayMusicStream(mRain); PlayMusicStream(mDrone); PlayMusicStream(mWind); musStarted = true; }
@@ -2950,10 +3177,49 @@ int main()
         float glitch = 0, flashPost = 0; Vector3 tint = { 1, 1, 1 };
 
         // =================== UPDATE ===================
-        if (st == ST_MENU) {
+        if (chatOpen && st == ST_PLAY) {
+            chatUpdate();
+        } else if (st == ST_MENU) {
             if (IsKeyPressed(KEY_S)) { settingsFrom = ST_MENU; st = ST_SETTINGS; setRow = 0; }
-            if (IsKeyPressed(KEY_ENTER)) { st = ST_INTRO; introIdx = 0; PlaySound(sBlip); }
+            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN)) { menuSel = 1 - menuSel; PlaySound(sBlip); }
+            if (IsKeyPressed(KEY_ONE)) menuSel = 0;
+            if (IsKeyPressed(KEY_TWO)) menuSel = 1;
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ONE) || IsKeyPressed(KEY_TWO)) {
+                PlaySound(sBlip);
+                if (menuSel == 0) { st = ST_INTRO; introIdx = 0; }               // офлайн: как раньше
+                else { st = ST_ONLINE; oMode = 0; menuSel = 0; oMsg.clear(); while (GetCharPressed() > 0) {} }   // онлайн
+            }
             if (IsKeyPressed(KEY_ESCAPE)) break;
+        } else if (st == ST_ONLINE) {
+            bool busy = net::status() == net::CONNECTING || oHostWait;
+            if (oHostWait) {   // ждём запуск встроенного сервера, затем входим в него
+                if (hostsrv::error()[0]) { oMsg = hostsrv::error(); hostsrv::stop(); oHostWait = false; }
+                else if (hostsrv::listening() && net::status() == net::OFF) { oHosting = true; oHost = "127.0.0.1:7777"; net::connectTo("127.0.0.1", 7777, oName, ""); }
+            }
+            if (oMode == 0) {
+                if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN)) { menuSel = 1 - menuSel; PlaySound(sBlip); }
+                if (IsKeyPressed(KEY_ONE)) menuSel = 0;
+                if (IsKeyPressed(KEY_TWO)) menuSel = 1;
+                if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ONE) || IsKeyPressed(KEY_TWO)) { oMode = menuSel == 0 ? 1 : 2; oField = 0; oMsg.clear(); while (GetCharPressed() > 0) {} }
+                if (IsKeyPressed(KEY_ESCAPE)) { st = ST_MENU; menuSel = 1; }
+            } else {
+                std::string* F[3]; const char* LB[3]; size_t LM[3]; int nf = formFields(F, LB, LM);
+                if (oField >= nf) oField = 0;
+                std::string& fld = *F[oField]; size_t lim = LM[oField];
+                for (int cp; (cp = GetCharPressed()) > 0;) { if (!busy && cp >= 32 && cp < 127 && fld.size() < lim) fld += (char)cp; else if (!busy && okChar(cp) && oField != (oMode == 1 ? 1 : -1) && fld.size() < lim) { int n = 0; const char* u = CodepointToUTF8(cp, &n); fld.append(u, n); } }
+                if (!busy && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_V)) {
+                    const char* cb = GetClipboardText();
+                    if (cb) for (const char* c = cb; *c && fld.size() < lim; c++) if (*c >= 33 && *c < 127) fld += *c;
+                }
+                if (!busy && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE))) popUtf8(fld);
+                if (!busy && IsKeyPressed(KEY_TAB)) oField = (oField + 1) % nf;
+                if (!busy && IsKeyPressed(KEY_DOWN)) oField = (oField + 1) % nf;
+                if (!busy && IsKeyPressed(KEY_UP)) oField = (oField + nf - 1) % nf;
+                if (!busy && IsKeyPressed(KEY_ENTER)) { if (oMode == 1) connectTo(oAddr); else createServer(); }
+                if (IsKeyPressed(KEY_ESCAPE)) { net::disconnect(); if (oHostWait) { hostsrv::stop(); oHostWait = false; } oMode = 0; oMsg.clear(); }
+            }
+            if (net::status() == net::ONLINE) { oMode = 0; oHostWait = false; startOnline(); }
+            else if (net::status() == net::FAILED) { oMsg = net::error(); net::disconnect(); if (oHostWait || oHosting) { hostsrv::stop(); oHostWait = oHosting = false; } }
         } else if (st == ST_INTRO) {
             if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) {
                 PlaySound(sBlip); introIdx++;
@@ -2983,6 +3249,7 @@ int main()
             if (IsKeyPressed(KEY_M)) rainOn = !rainOn;
             if (IsKeyPressed(KEY_Q)) { st = ST_MENU; loc = L_FLAT; EnableCursor(); }
         } else if (st == ST_PLAY) {
+            if (online && IsKeyPressed(KEY_T)) { chatOpen = true; chatBuf.clear(); while (GetCharPressed() > 0) {} }
             bool realWorld = (loc == L_FLAT || loc == L_STAIRS || loc == L_STREET || loc == L_SHOP);
             if (realWorld) gameMin += dt * TIME_SPEED;
             if (gameMin >= FORCE_SLEEP) {
@@ -2990,6 +3257,14 @@ int main()
                 else { notify("Вы засыпаете от усталости…"); startNight(); }
             }
             if (st == ST_PLAY && !nightWarned && gameMin >= 21 * 60 + 30 && loc != L_FLAT) { nightWarned = true; notify("Скоро полная темнота! Возвращайтесь в квартиру!", 6.0f); }
+            if (hp <= 0 && st == ST_PLAY && online && lastHitBy >= 0 && lastHitT > 0) {   // убил другой игрок: возрождение
+                std::string who = "игрок"; for (auto& q : net::players()) if (q.id == lastHitBy) who = q.name;
+                net::sendKill(lastHitBy); lastHitBy = -1; lastHitT = 0;
+                hp = 100; invulnT = 4.0f; mobs.clear(); mcVy = 0;
+                if (loc == L_MC) { teleport(L_MC, CX0 + 0.5f, CZ0 - 2.5f, 3.14159f); pos.y = SPAWN_Y + 1 + 1.62f; }
+                else teleport(L_FLAT, 0.0f, 1.5f, 0.0f);
+                notify("Вас убил " + who + ". Вы возродились (4 секунды защиты).", 5.0f);
+            }
             if (hp <= 0 && st == ST_PLAY) {
                 if (loc == L_MC) { hp = 100; mcFood = 100; mcVy = 0; mobs.clear(); teleport(L_MC, CX0 + 0.5f, CZ0 - 2.5f, 3.14159f); pos.y = SPAWN_Y + 1 + 1.62f; notify("Вы погибли… и возродились у спавна. Вещи при вас.", 5.0f); }
                 else gameOver("ВЫ ПОГИБЛИ", "Мутанты растерзали вас на улице.");
@@ -3326,6 +3601,7 @@ int main()
 
         // =================== UI ===================
         drawHUD(sw, sh, fs);
+        drawOnlineUI(sw, sh, fs, cam);
         if (st == ST_PLAY && !camUp && !promptTxt.empty()) TC(promptTxt, sw / 2.0f, sh * 0.72f, fs, Col(240, 230, 170));
         if (st == ST_PLAY) T("WASD — ходьба  Shift — бег  F — камера  G — ружьё  R — перезарядка  ЛКМ — снимок/выстрел  E — действие  Esc — пауза", 16, sh - fs * 1.6f, fs * 0.62f, Col(120, 120, 110));
 
@@ -3333,18 +3609,46 @@ int main()
             DrawRectangle(0, 0, sw, sh, Col(0, 0, 0, 140));
             TC("NIGHTWATCH PSX", sw / 2.0f, sh * 0.14f, fs * 3.4f, Col(210, 60, 50));
             TC("психологический хоррор о десяти днях в квартире", sw / 2.0f, sh * 0.14f + fs * 4.2f, fs * 1.0f, Col(190, 185, 170));
-            float y = sh * 0.52f;
+            float y = sh * 0.47f;
             const char* H[] = { "Открывай дверь только людям. Мутанты выдают себя: белые немигающие глаза,", "серая кожа, неестественная улыбка, дёрганые движения и монотонная речь.",
                                 "Фотографируй аномалии камерой и публикуй снимки в блоге.", "Выходи на улицу за едой и патронами. Двери ведут в другие миры, а за ними — бесконечная дорога с ордами.",
                                 "WASD — ходьба, Shift — бег, E — действие, F — камера, G — ружьё, R — перезарядка, ЛКМ — снимок/выстрел", "В дверях: 1-4 — вопросы, Y — впустить, N — отказать, C — глазок/камера" };
             for (auto& l : H) { TC(l, sw / 2.0f, y, fs * 0.85f, Col(190, 185, 170)); y += fs * 1.2f; }
-            if (fmodf(t, 1.4f) < 0.9f) TC("ENTER — начать игру      S — настройки      ESC — выход", sw / 2.0f, sh * 0.9f, fs * 1.1f, Col(235, 230, 200));
+            {
+                const char* MO[2] = { "ОФЛАЙН  —  одиночная игра", "ОНЛАЙН  —  играть с друзьями" };
+                for (int i = 0; i < 2; i++) TC(std::string(menuSel == i ? "> " : "  ") + MO[i] + (menuSel == i ? " <" : "  "), sw / 2.0f, sh * 0.795f + i * fs * 1.5f, fs * 1.25f, menuSel == i ? Col(255, 235, 150) : Col(170, 165, 150));
+                TC("↑/↓ или 1/2 — выбор      ENTER — подтвердить      S — настройки      ESC — выход", sw / 2.0f, sh * 0.945f, fs * 0.85f, Col(150, 150, 140));
+            }
         } else if (st == ST_INTRO) {
             DrawRectangle(0, 0, sw, sh, BLACK);
             float w = sw * 0.6f;
             float h = TW(INTRO[introIdx], 0, 0, w, fs * 1.5f, WHITE, false);
             TW(INTRO[introIdx], sw / 2 - w / 2, sh / 2 - h / 2, w, fs * 1.5f, Col(220, 215, 200));
             TC("ENTER — далее", sw / 2.0f, sh * 0.9f, fs * 0.9f, Col(120, 120, 110));
+        } else if (st == ST_ONLINE) {
+            DrawRectangle(0, 0, sw, sh, Col(6, 6, 9, 255));
+            TC("ОНЛАЙН-РЕЖИМ", sw / 2.0f, sh * 0.08f, fs * 2.4f, Col(210, 60, 50));
+            bool busy = net::status() == net::CONNECTING || oHostWait;
+            if (oMode == 0) {
+                const char* OP[2] = { "1.  ПОДКЛЮЧИТЬСЯ К СЕРВЕРУ  (по IP и порту)", "2.  СОЗДАТЬ СВОЙ СЕРВЕР" };
+                for (int i = 0; i < 2; i++) TC(OP[i], sw / 2.0f, sh * 0.34f + i * fs * 3.2f, fs * 1.4f, i == menuSel ? Col(255, 235, 150) : Col(160, 160, 150));
+                TC("↑↓ / 1, 2 — выбор      ENTER — далее      ESC — назад", sw / 2.0f, sh * 0.93f, fs * 0.85f, Col(150, 150, 140));
+            } else {
+                TC(oMode == 1 ? "ПОДКЛЮЧЕНИЕ К СЕРВЕРУ" : "СОЗДАНИЕ СЕРВЕРА", sw / 2.0f, sh * 0.16f, fs * 1.3f, Col(220, 215, 190));
+                std::string* F[3]; const char* LB[3]; size_t LM[3]; int nf = formFields(F, LB, LM);
+                for (int i = 0; i < nf; i++) {
+                    float by = sh * 0.26f + i * fs * 3.0f; bool act = (i == oField);
+                    T(LB[i], sw * 0.25f, by, fs * 0.8f, act ? Col(255, 235, 150) : Col(160, 160, 150));
+                    DrawRectangle((int)(sw * 0.25f), (int)(by + fs * 1.0f), (int)(sw * 0.5f), (int)(fs * 1.5f), act ? Col(40, 40, 50, 255) : Col(22, 22, 28, 255));
+                    std::string v = *F[i];
+                    T(v + (act && !busy && fmodf(t, 1.0f) < 0.5f ? "_" : ""), sw * 0.25f + 10, by + fs * 1.2f, fs * 1.0f, WHITE);
+                }
+                float ty = sh * 0.26f + nf * fs * 3.0f + fs * 0.3f;
+                if (busy) TC(oHostWait ? "Запуск сервера..." : "Подключение...", sw / 2.0f, ty, fs * 1.1f, Col(230, 220, 140));
+                else if (!oMsg.empty()) TW(oMsg, sw * 0.2f, ty, sw * 0.6f, fs * 1.0f, Col(240, 100, 90));
+                if (oMode == 2) TW("Сервер запустится прямо в игре, адрес появится вверху справа (F4 — копировать) — отдайте его друзьям. Игра сама подберёт способ: прямой IP (UPnP) или бесплатный туннель bore / pinggy / serveo — без регистрации и карты. Если друзья не заходят, нажмите F6 в игре.", sw * 0.2f, sh * 0.76f, sw * 0.6f, fs * 0.75f, Col(150, 150, 140));
+                TC("TAB — другое поле      ENTER — далее      ESC — назад", sw / 2.0f, sh * 0.93f, fs * 0.85f, Col(150, 150, 140));
+            }
         } else if (st == ST_MCUI) {
             mcUiDraw(sw, sh, fs);
         } else if (st == ST_SETTINGS) {
@@ -3432,8 +3736,8 @@ int main()
         if (st == ST_PLAY && IsKeyDown(KEY_TAB)) {
             DrawRectangle((int)(sw * 0.15f), (int)(sh * 0.1f), (int)(sw * 0.7f), (int)(sh * 0.8f), Col(0, 0, 0, 215));
             TC("КВЕСТЫ", sw / 2.0f, sh * 0.12f, fs * 1.6f, Col(220, 215, 190));
-            for (int q = 0; q < 10; q++) {
-                float y = sh * 0.22f + q * fs * 1.55f; int pg = std::min(questProg(q), QG[q]);
+            for (int q = 0; q < 13; q++) {
+                float y = sh * 0.2f + q * fs * 1.4f; int pg = std::min(questProg(q), QG[q]);
                 T(std::string(questDone[q] ? "[x] " : "[ ] ") + QN[q] + " — " + QD[q], sw * 0.18f, y, fs * 0.85f, questDone[q] ? Col(120, 220, 130) : Col(220, 215, 190));
                 T(questDone[q] ? std::string("награда получена") : (std::to_string(pg) + "/" + std::to_string(QG[q]) + "  (" + QR[q] + ")"), sw * 0.18f, y + fs * 0.75f, fs * 0.62f, Col(150, 150, 140));
             }
@@ -3445,6 +3749,7 @@ int main()
 
     if (mcReady) mcSave();
     CloseAudioDevice();
+    hostsrv::stop();
     CloseWindow();
     return 0;
 }
