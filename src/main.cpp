@@ -138,7 +138,7 @@ static void buildSounds()
 // ----------------------------------------------------------------------------
 //  World layout
 // ----------------------------------------------------------------------------
-enum Loc { L_FLAT, L_STAIRS, L_STREET, L_SHOP, L_FARM, L_HOUSE, L_BASE, L_FOREST, L_MAZE, L_CASTLE, L_CITY, L_REALM };
+enum Loc { L_FLAT, L_STAIRS, L_STREET, L_SHOP, L_FARM, L_HOUSE, L_BASE, L_FOREST, L_MAZE, L_CASTLE, L_CITY, L_REALM, L_MC };
 static Loc loc = L_FLAT;
 static int floorNo = 7;
 enum Room { R_COR = 0, R_KIT = 1, R_BED = 2, R_BATH = 3 };
@@ -411,7 +411,7 @@ static int roomOf(float x, float z)
 // ----------------------------------------------------------------------------
 //  Game data
 // ----------------------------------------------------------------------------
-enum State { ST_MENU, ST_INTRO, ST_PLAY, ST_DOOR, ST_PC, ST_NIGHT, ST_OVER, ST_END, ST_PAUSE, ST_SHOP, ST_SETTINGS };
+enum State { ST_MENU, ST_INTRO, ST_PLAY, ST_DOOR, ST_PC, ST_NIGHT, ST_OVER, ST_END, ST_PAUSE, ST_SHOP, ST_SETTINGS, ST_MCUI };
 enum AType { A_SHADOW = 0, A_HAND = 1, A_FRIDGE = 2, A_CAR = 3 };
 static const char* ANAME[] = { "Тёмный силуэт с красными глазами", "Кровавый отпечаток ладони", "Холодильник, открывшийся сам", "Пустая машина с горящими фарами" };
 
@@ -533,6 +533,7 @@ static Flake flakes[170];
 static int promptAct = 0, promptIdx = -1; static std::string promptTxt;
 static std::string shopMsg;
 static Color skyCol = { 3, 4, 6, 255 };
+static bool mcReady = false;
 static bool hasKey = false, sawBomb = false, farmInit = false, sirenOn = false;
 static int vegDone = 0, sheepDone = 0, cityPhase = 0;
 static float cityT = 0, cityFlash = 0, chirpT = 5;
@@ -565,7 +566,7 @@ static void startDay()
 
 static void resetGame()
 {
-    hasKey = false; sawBomb = false; farmInit = false; vegDone = 0; sheepDone = 0; cityPhase = 0; cityT = 0; cityFlash = 0; sirenOn = false;
+    mcReady = false; hasKey = false; sawBomb = false; farmInit = false; vegDone = 0; sheepDone = 0; cityPhase = 0; cityT = 0; cityFlash = 0; sirenOn = false;
     for (auto& pl : plots) { pl.state = 0; pl.t = 0; }
     hp = 100; money = 150; rations = 4; initWeapons(); initPicks(); gunUp = false; loc = L_FLAT; realmIdx = 0; realmMax = -1; kills = 0; totalKills = 0; stam = 100; vel = Vector3{ 0, 0, 0 };
     for (int q = 0; q < 10; q++) questDone[q] = false;
@@ -798,6 +799,7 @@ static void damageNpc(Npc& n, float dmg)
     }
 }
 
+static void mcGunPellet(Vector3 d, const Weapon& w);
 static void fireWeapon()
 {
     const Weapon& w = WEAPONS[curW];
@@ -809,6 +811,7 @@ static void fireWeapon()
     Vector3 u = Vector3CrossProduct(r, f);
     for (int p = 0; p < w.pellets; p++) {
         Vector3 d = Vector3Normalize(Vector3Add(f, Vector3Add(Vector3Scale(r, (frand() - 0.5f) * w.spread * 2), Vector3Scale(u, (frand() - 0.5f) * w.spread * 2))));
+        if (loc == L_MC) { mcGunPellet(d, w); continue; }
         std::vector<std::pair<float, int>> hits;
         for (size_t i = 0; i < npcs.size(); i++) {
             Npc& n = npcs[i]; if (n.dead) continue;
@@ -955,6 +958,545 @@ static void updateFarm(float dt)
 }
 
 
+
+// ===========================================================================
+//  CUBE WORLD (Minecraft-like): terrain, mining, building, crafting, mobs
+// ===========================================================================
+static void giveWeapon(int id, bool announce);
+static const int MW = 128, MH = 64, MD = 128;
+static unsigned char MCB[MW * MH * MD];
+enum { B_AIR = 0, B_GRASS, B_DIRT, B_STONE, B_COBBLE, B_LOG, B_PLANKS, B_LEAVES, B_SAND, B_GLASS, B_COAL, B_IRON, B_DIAM, B_BEDROCK, B_TABLE, B_FURNACE, B_CHEST, B_TORCH, B_FARM, B_WHEAT0, B_WHEAT1, B_WHEAT2, B_WHEAT3, B_BED, B_FLOWER, B_PORTAL, B_COUNT };
+enum { I_STICK = 100, I_COAL, I_IRONORE, I_INGOT, I_DIAMOND, I_RAW, I_COOKED, I_WHEAT, I_SEEDS, I_BREAD, I_APPLE, I_WOOL, I_ARROW, I_BOW, I_TOOL = 110 };
+static const int CX0 = 64, CZ0 = 64, SPAWN_Y = 26;
+struct Stack { int id, n; };
+struct Chest { int x, y, z; Stack s[27]; };
+struct McMob { float x, y, z, vx, vy, vz; int type; float hp, atk, wt, tx, tz, face, hurt; bool ground; };
+struct Sp { int x, y, z; };
+static Stack inv[36], cursorStack = { 0, 0 };
+static std::vector<Chest> chests;
+static std::vector<McMob> mobs;
+static std::vector<Sp> specials;
+static unsigned mcSeed = 1234u;
+static float mcT = 0.08f, mcFood = 100, mcVy = 0, mineT = 0, atkCd = 0, bowCd = 0, cropT = 0, spawnT2 = 0, saveT = 0, fallV = 0;
+static bool mcGround = false;
+static int sel = 0, mcUiMode = 0, mcChest = -1, recScroll = 0;
+static int tgtX = 0, tgtY = 0, tgtZ = 0, tgtFX = 0, tgtFY = 0, tgtFZ = 0, mineX = -1, mineY = -1, mineZ = -1;
+static bool tgtHit = false;
+static Mesh chunkMesh[8][8]; static bool chunkLoaded[8][8], chunkDirty[8][8];
+static Material mcMat;
+static Color bTop[B_COUNT], bSide[B_COUNT], bBot[B_COUNT]; static int bMat[B_COUNT];
+
+static inline bool isSpecial(int b) { return b == B_TORCH || (b >= B_WHEAT0 && b <= B_WHEAT3) || b == B_BED || b == B_FLOWER; }
+static inline bool isCube(int b) { return b != B_AIR && !isSpecial(b); }
+static inline int mcIdx(int x, int y, int z) { return (y * MD + z) * MW + x; }
+static int mcGet(int x, int y, int z) { if (y < 0) return B_BEDROCK; if (y >= MH) return B_AIR; if (x < 0 || z < 0 || x >= MW || z >= MD) return B_BEDROCK; return MCB[mcIdx(x, y, z)]; }
+
+static float mh(int x, int y, int z) { unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u + (unsigned)z * 2147483647u + mcSeed * 2654435761u; h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return (h & 0xFFFFFF) / 16777215.0f; }
+static float vn2(float x, float z) { int xi = (int)floorf(x), zi = (int)floorf(z); float fx = x - xi, fz = z - zi; fx = fx * fx * (3 - 2 * fx); fz = fz * fz * (3 - 2 * fz); return Lerp(Lerp(mh(xi, 0, zi), mh(xi + 1, 0, zi), fx), Lerp(mh(xi, 0, zi + 1), mh(xi + 1, 0, zi + 1), fx), fz); }
+static float vn3(float x, float y, float z) {
+    int xi = (int)floorf(x), yi = (int)floorf(y), zi = (int)floorf(z); float fx = x - xi, fy = y - yi, fz = z - zi;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+    float a = Lerp(Lerp(mh(xi, yi, zi), mh(xi + 1, yi, zi), fx), Lerp(mh(xi, yi + 1, zi), mh(xi + 1, yi + 1, zi), fx), fy);
+    float b = Lerp(Lerp(mh(xi, yi, zi + 1), mh(xi + 1, yi, zi + 1), fx), Lerp(mh(xi, yi + 1, zi + 1), mh(xi + 1, yi + 1, zi + 1), fx), fy);
+    return Lerp(a, b, fz);
+}
+static float fbm2(float x, float z) { return vn2(x, z) * 0.6f + vn2(x * 2, z * 2) * 0.3f + vn2(x * 4, z * 4) * 0.1f; }
+static int mcSurface(int x, int z) { for (int y = MH - 1; y > 0; y--) if (isCube(mcGet(x, y, z))) return y; return 1; }
+
+static void initBlocks()
+{
+    auto S = [&](int b, Color t, Color sd, Color bo, int m) { bTop[b] = t; bSide[b] = sd; bBot[b] = bo; bMat[b] = m; };
+    Color dirt = Col(132, 95, 65);
+    S(B_GRASS, Col(96, 165, 62), dirt, dirt, M_GRASS); S(B_DIRT, dirt, dirt, dirt, M_DIRT);
+    S(B_STONE, Col(128, 128, 134), Col(120, 120, 126), Col(110, 110, 116), M_PLAIN); S(B_COBBLE, Col(112, 112, 116), Col(105, 105, 110), Col(95, 95, 100), M_STONE);
+    S(B_LOG, Col(155, 120, 72), Col(104, 76, 46), Col(155, 120, 72), M_WOOD); S(B_PLANKS, Col(176, 138, 84), Col(168, 130, 78), Col(160, 122, 72), M_WOOD);
+    S(B_LEAVES, Col(60, 135, 46), Col(54, 124, 42), Col(50, 115, 40), M_HEDGE); S(B_SAND, Col(226, 212, 152), Col(218, 204, 146), Col(210, 196, 140), M_PLAIN);
+    S(B_GLASS, Col(190, 228, 240), Col(180, 220, 235), Col(170, 210, 228), M_PLAIN);
+    S(B_COAL, Col(40, 40, 46), Col(48, 48, 54), Col(44, 44, 50), M_PLAIN); S(B_IRON, Col(214, 160, 120), Col(204, 152, 112), Col(196, 146, 108), M_PLAIN);
+    S(B_DIAM, Col(70, 235, 240), Col(64, 220, 228), Col(60, 210, 218), M_PLAIN); S(B_BEDROCK, Col(38, 38, 44), Col(34, 34, 40), Col(30, 30, 36), M_PLAIN);
+    S(B_TABLE, Col(196, 150, 90), Col(150, 100, 50), Col(120, 80, 40), M_WOOD); S(B_FURNACE, Col(118, 118, 124), Col(96, 96, 102), Col(90, 90, 96), M_STONE);
+    S(B_CHEST, Col(176, 120, 48), Col(150, 100, 40), Col(120, 80, 35), M_WOOD); S(B_FARM, Col(86, 58, 36), Col(110, 78, 52), Col(110, 78, 52), M_DIRT);
+    S(B_PORTAL, Col(180, 80, 255), Col(180, 80, 255), Col(180, 80, 255), M_EMIT);
+}
+
+static std::string itemName(int id)
+{
+    static const char* BN[B_COUNT] = { "", "Трава", "Земля", "Камень", "Булыжник", "Бревно", "Доски", "Листва", "Песок", "Стекло", "Угольная руда", "Железная руда", "Алмазная руда", "Бедрок", "Верстак", "Печь", "Сундук", "Факел", "Грядка", "Росток", "Росток", "Пшеница", "Пшеница", "Кровать", "Цветок", "Портал" };
+    if (id > 0 && id < B_COUNT) return BN[id];
+    switch (id) {
+    case I_STICK: return "Палка"; case I_COAL: return "Уголь"; case I_IRONORE: return "Железная руда (добытая)"; case I_INGOT: return "Железный слиток"; case I_DIAMOND: return "Алмаз";
+    case I_RAW: return "Сырое мясо"; case I_COOKED: return "Жареное мясо"; case I_WHEAT: return "Пшеница"; case I_SEEDS: return "Семена"; case I_BREAD: return "Хлеб";
+    case I_APPLE: return "Яблоко"; case I_WOOL: return "Шерсть"; case I_ARROW: return "Стрела"; case I_BOW: return "Лук";
+    }
+    if (id >= I_TOOL && id < I_TOOL + 20) {
+        int k = id - I_TOOL, ty = k / 4, ti = k % 4;
+        static const char* AF[4] = { "Деревянная", "Каменная", "Железная", "Алмазная" }; static const char* AM[4] = { "Деревянный", "Каменный", "Железный", "Алмазный" };
+        static const char* NN[5] = { "кирка", "топор", "лопата", "меч", "мотыга" };
+        bool m = (ty == 1 || ty == 3);
+        return std::string(m ? AM[ti] : AF[ti]) + " " + NN[ty];
+    }
+    return "?";
+}
+static Color itemColor(int id)
+{
+    if (id > 0 && id < B_COUNT) return bTop[id].a == 0 && id == B_TORCH ? Col(255, 190, 70) : (id == B_TORCH ? Col(255, 190, 70) : (id == B_BED ? Col(200, 50, 50) : (id == B_FLOWER ? Col(240, 90, 120) : (id >= B_WHEAT0 && id <= B_WHEAT3 ? Col(210, 190, 70) : bTop[id]))));
+    switch (id) {
+    case I_STICK: return Col(150, 110, 60); case I_COAL: return Col(30, 30, 34); case I_IRONORE: return Col(214, 160, 120); case I_INGOT: return Col(220, 220, 226); case I_DIAMOND: return Col(80, 240, 245);
+    case I_RAW: return Col(230, 130, 140); case I_COOKED: return Col(160, 95, 55); case I_WHEAT: return Col(225, 200, 80); case I_SEEDS: return Col(90, 170, 70); case I_BREAD: return Col(205, 160, 95);
+    case I_APPLE: return Col(220, 40, 40); case I_WOOL: return Col(240, 240, 240); case I_ARROW: return Col(180, 180, 185); case I_BOW: return Col(140, 95, 50);
+    }
+    if (id >= I_TOOL && id < I_TOOL + 20) { static const Color TC[4] = { Col(165, 125, 72), Col(135, 135, 140), Col(215, 215, 222), Col(80, 235, 240) }; return TC[(id - I_TOOL) % 4]; }
+    return Col(200, 0, 200);
+}
+static int itemMax(int id) { if (id >= I_TOOL && id < I_TOOL + 20) return 1; if (id == I_BOW) return 1; return 64; }
+static bool isPlaceable(int id) { return id == B_DIRT || id == B_STONE || id == B_COBBLE || id == B_LOG || id == B_PLANKS || id == B_LEAVES || id == B_SAND || id == B_GLASS || id == B_TABLE || id == B_FURNACE || id == B_CHEST || id == B_TORCH || id == B_BED; }
+static int foodValue(int id) { switch (id) { case I_COOKED: return 45; case I_BREAD: return 30; case I_APPLE: return 14; case I_RAW: return 8; } return 0; }
+
+static bool addItem(int id, int n)
+{
+    for (int i = 0; i < 36 && n > 0; i++) if (inv[i].id == id && inv[i].n < itemMax(id)) { int a = std::min(n, itemMax(id) - inv[i].n); inv[i].n += a; n -= a; }
+    for (int i = 0; i < 36 && n > 0; i++) if (inv[i].id == 0) { int a = std::min(n, itemMax(id)); inv[i].id = id; inv[i].n = a; n -= a; }
+    return n == 0;
+}
+static int countItem(int id) { int c = 0; for (auto& s2 : inv) if (s2.id == id) c += s2.n; return c; }
+static void takeItem(int id, int n) { for (auto& s2 : inv) if (s2.id == id && n > 0) { int a = std::min(n, s2.n); s2.n -= a; n -= a; if (s2.n == 0) s2.id = 0; } }
+
+// ---- block properties ----
+static float blkHard(int b) {
+    switch (b) { case B_GRASS: case B_DIRT: case B_FARM: return 0.6f; case B_SAND: return 0.5f; case B_STONE: return 1.5f; case B_COBBLE: return 2.0f; case B_LOG: case B_PLANKS: return 2.0f;
+    case B_LEAVES: return 0.2f; case B_GLASS: return 0.3f; case B_COAL: case B_IRON: case B_DIAM: return 3.0f; case B_TABLE: case B_CHEST: return 2.5f; case B_FURNACE: return 3.5f;
+    case B_BEDROCK: case B_PORTAL: return -1.0f; case B_BED: return 0.2f; } return 0.0f; }
+static int blkTool(int b) { switch (b) { case B_STONE: case B_COBBLE: case B_COAL: case B_IRON: case B_DIAM: case B_FURNACE: return 1; case B_LOG: case B_PLANKS: case B_TABLE: case B_CHEST: return 2; case B_GRASS: case B_DIRT: case B_SAND: case B_FARM: return 3; } return 0; }
+static int blkMinTier(int b) { switch (b) { case B_STONE: case B_COBBLE: case B_COAL: case B_FURNACE: return 0; case B_IRON: return 1; case B_DIAM: return 2; } return -1; }
+static bool toolOf(int id, int& ty, int& ti) { if (id >= I_TOOL && id < I_TOOL + 20) { ty = (id - I_TOOL) / 4; ti = (id - I_TOOL) % 4; return true; } ty = ti = -1; return false; }
+static bool canHarvest(int b, int held)
+{
+    int need = blkMinTier(b); if (need < 0) return true;
+    int ty, ti; if (!toolOf(held, ty, ti) || ty != 0) return false; return ti >= need;
+}
+static float mineTime(int b, int held)
+{
+    float h = blkHard(b); if (h < 0) return 1e9f; if (h == 0) return 0.05f;
+    int req = blkTool(b), ty, ti; bool has = toolOf(held, ty, ti);
+    bool match = has && ((req == 1 && ty == 0) || (req == 2 && ty == 1) || (req == 3 && ty == 2));
+    static const float SP[4] = { 2.0f, 3.5f, 5.0f, 7.0f };
+    float sp = match ? SP[ti] : 1.0f;
+    if (req == 1 && !canHarvest(b, held)) h *= 3.3f;
+    return h / sp * 0.8f;
+}
+
+// ---- mesh ----
+static void mcDirty(int x, int z)
+{
+    int cx = x >> 4, cz = z >> 4; if (cx < 0 || cz < 0 || cx > 7 || cz > 7) return;
+    chunkDirty[cx][cz] = true;
+    if ((x & 15) == 0 && cx > 0) chunkDirty[cx - 1][cz] = true; if ((x & 15) == 15 && cx < 7) chunkDirty[cx + 1][cz] = true;
+    if ((z & 15) == 0 && cz > 0) chunkDirty[cx][cz - 1] = true; if ((z & 15) == 15 && cz < 7) chunkDirty[cx][cz + 1] = true;
+}
+static void mcBuildChunk(int cx, int cz)
+{
+    static const int FN[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    static const float FV[6][4][3] = {
+        { { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 }, { 1, 0, 1 } }, { { 0, 0, 1 }, { 0, 1, 1 }, { 0, 1, 0 }, { 0, 0, 0 } },
+        { { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 }, { 1, 1, 0 } }, { { 0, 0, 1 }, { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 1 } },
+        { { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 }, { 0, 0, 1 } }, { { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 1, 0, 0 } } };
+    static const float SH[6] = { 0.82f, 0.82f, 1.0f, 0.55f, 0.7f, 0.7f };
+    std::vector<float> V; std::vector<unsigned char> C;
+    for (int y = 0; y < MH; y++) for (int lz = 0; lz < 16; lz++) for (int lx = 0; lx < 16; lx++) {
+        int x = cx * 16 + lx, z = cz * 16 + lz, b = mcGet(x, y, z);
+        if (!isCube(b)) continue;
+        for (int f = 0; f < 6; f++) {
+            int nb = mcGet(x + FN[f][0], y + FN[f][1], z + FN[f][2]);
+            if (y == 0 && f == 3) continue;
+            if (isCube(nb) && nb != B_GLASS) continue;
+            if (b == B_GLASS && nb == B_GLASS) continue;
+            Color c = f == 2 ? bTop[b] : (f == 3 ? bBot[b] : bSide[b]);
+            float j = 0.93f + 0.14f * mh(x * 3 + f, y, z * 7 + f);
+            float k = SH[f] * j;
+            unsigned char r = (unsigned char)fminf(255.0f, c.r * k), g = (unsigned char)fminf(255.0f, c.g * k), bl = (unsigned char)fminf(255.0f, c.b * k), a = (unsigned char)bMat[b];
+            int order[6] = { 0, 1, 2, 0, 2, 3 };
+            for (int q = 0; q < 6; q++) {
+                const float* v = FV[f][order[q]];
+                V.push_back(x + v[0]); V.push_back(y + v[1]); V.push_back(z + v[2]);
+                C.push_back(r); C.push_back(g); C.push_back(bl); C.push_back(a);
+            }
+        }
+    }
+    if (chunkLoaded[cx][cz]) { UnloadMesh(chunkMesh[cx][cz]); chunkLoaded[cx][cz] = false; }
+    chunkDirty[cx][cz] = false;
+    if (V.empty()) return;
+    Mesh m = { 0 };
+    m.vertexCount = (int)(V.size() / 3); m.triangleCount = m.vertexCount / 3;
+    m.vertices = (float*)RL_MALLOC(V.size() * sizeof(float)); memcpy(m.vertices, V.data(), V.size() * sizeof(float));
+    m.colors = (unsigned char*)RL_MALLOC(C.size()); memcpy(m.colors, C.data(), C.size());
+    UploadMesh(&m, false);
+    chunkMesh[cx][cz] = m; chunkLoaded[cx][cz] = true;
+}
+static void mcSet(int x, int y, int z, int b)
+{
+    if (x < 0 || z < 0 || x >= MW || z >= MD || y < 0 || y >= MH) return;
+    int old = MCB[mcIdx(x, y, z)];
+    if (isSpecial(old)) for (size_t i = 0; i < specials.size(); i++) if (specials[i].x == x && specials[i].y == y && specials[i].z == z) { specials.erase(specials.begin() + i); break; }
+    MCB[mcIdx(x, y, z)] = (unsigned char)b;
+    if (isSpecial(b)) specials.push_back(Sp{ x, y, z });
+    mcDirty(x, z);
+}
+static void mcRebuildSpecials() { specials.clear(); for (int y = 0; y < MH; y++) for (int z = 0; z < MD; z++) for (int x = 0; x < MW; x++) if (isSpecial(MCB[mcIdx(x, y, z)])) specials.push_back(Sp{ x, y, z }); }
+
+// ---- generation ----
+static void mcGenerate()
+{
+    mcSeed = (unsigned)time(NULL) & 0xFFFFFF;
+    memset(MCB, 0, sizeof(MCB));
+    for (int x = 0; x < MW; x++) for (int z = 0; z < MD; z++) {
+        int h = (int)(24 + 14 * (fbm2(x * 0.018f, z * 0.018f) - 0.5f) * 2 + 4 * (vn2(x * 0.07f, z * 0.07f) - 0.5f));
+        h = std::max(8, std::min(MH - 14, h));
+        bool sandy = h < 21;
+        for (int y = 0; y <= h; y++) {
+            int b;
+            if (y == 0) b = B_BEDROCK; else if (y < h - 3) b = B_STONE; else if (y < h) b = sandy ? B_SAND : B_DIRT; else b = sandy ? B_SAND : B_GRASS;
+            if (b == B_STONE && y > 4 && y < h - 5 && vn3(x * 0.09f, y * 0.13f, z * 0.09f) > 0.74f) b = B_AIR;
+            if (b == B_STONE) {
+                float r = mh(x, y, z * 3 + 1);
+                if (y < 46 && r < 0.012f) b = B_COAL; else if (y < 32 && r > 0.9930f && r <= 1.0f) b = B_IRON;
+                else if (y < 32 && r > 0.986f && r <= 0.9930f) b = B_IRON; else if (y < 14 && r > 0.9965f) b = B_DIAM;
+            }
+            MCB[mcIdx(x, y, z)] = (unsigned char)b;
+        }
+    }
+    // spawn platform
+    for (int x = CX0 - 11; x <= CX0 + 11; x++) for (int z = CZ0 - 11; z <= CZ0 + 11; z++) {
+        if ((x - CX0) * (x - CX0) + (z - CZ0) * (z - CZ0) > 110) continue;
+        for (int y = 0; y < MH; y++) MCB[mcIdx(x, y, z)] = (unsigned char)(y == 0 ? B_BEDROCK : (y <= 22 ? B_STONE : (y <= 25 ? B_DIRT : (y == SPAWN_Y ? B_GRASS : B_AIR))));
+    }
+    // trees
+    for (int k = 0; k < 300; k++) {
+        int x = 4 + (int)(mh(k, 1, 1) * (MW - 8)), z = 4 + (int)(mh(k, 2, 2) * (MD - 8)); int y = mcSurface(x, z);
+        if (mcGet(x, y, z) != B_GRASS) continue; if (abs(x - CX0) < 14 && abs(z - CZ0) < 14) continue;
+        int th = 4 + (int)(mh(k, 3, 3) * 3);
+        for (int i = 1; i <= th; i++) MCB[mcIdx(x, y + i, z)] = B_LOG;
+        for (int dy = th - 2; dy <= th + 1; dy++) for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) {
+            int rr = abs(dx) + abs(dz); if (rr > 3 || (dy == th + 1 && rr > 1)) continue; if (dx == 0 && dz == 0 && dy <= th) continue;
+            int xx = x + dx, yy = y + dy, zz = z + dz; if (xx < 0 || zz < 0 || xx >= MW || zz >= MD || yy >= MH) continue;
+            if (MCB[mcIdx(xx, yy, zz)] == B_AIR) MCB[mcIdx(xx, yy, zz)] = B_LEAVES;
+        }
+    }
+    // flowers
+    for (int x = 1; x < MW - 1; x++) for (int z = 1; z < MD - 1; z++) if (mh(x, 77, z) < 0.012f) { int y = mcSurface(x, z); if (mcGet(x, y, z) == B_GRASS && mcGet(x, y + 1, z) == B_AIR) MCB[mcIdx(x, y + 1, z)] = B_FLOWER; }
+    // ancient portal near spawn
+    for (int xx = 7; xx <= 10; xx++) for (int yy = SPAWN_Y + 1; yy <= SPAWN_Y + 5; yy++) {
+        bool border = (xx == 7 || xx == 10 || yy == SPAWN_Y + 1 || yy == SPAWN_Y + 5);
+        MCB[mcIdx(CX0 + xx, yy, CZ0 + 8)] = border ? B_COBBLE : B_PORTAL;
+    }
+    // starter chest with a little help
+    MCB[mcIdx(CX0 + 3, SPAWN_Y + 1, CZ0 + 2)] = B_CHEST;
+    Chest ch; memset(&ch, 0, sizeof(ch)); ch.x = CX0 + 3; ch.y = SPAWN_Y + 1; ch.z = CZ0 + 2;
+    ch.s[0] = Stack{ I_BREAD, 4 }; ch.s[1] = Stack{ B_TORCH, 6 };
+    chests.clear(); chests.push_back(ch);
+    memset(inv, 0, sizeof(inv)); mcT = 0.08f; mcFood = 100;
+}
+
+static bool mcSave()
+{
+    FILE* f = fopen("mcworld.sav", "wb"); if (!f) return false;
+    int ver = 2; int nc = (int)chests.size();
+    fwrite(&ver, 4, 1, f); fwrite(MCB, 1, sizeof(MCB), f); fwrite(inv, sizeof(inv), 1, f); fwrite(&nc, 4, 1, f);
+    if (nc) fwrite(chests.data(), sizeof(Chest), nc, f);
+    fwrite(&mcT, 4, 1, f); fwrite(&mcFood, 4, 1, f); fwrite(&mcSeed, 4, 1, f);
+    fclose(f); return true;
+}
+static bool mcLoad()
+{
+    FILE* f = fopen("mcworld.sav", "rb"); if (!f) return false;
+    int ver = 0, nc = 0; bool ok = fread(&ver, 4, 1, f) == 1 && ver == 2;
+    ok = ok && fread(MCB, 1, sizeof(MCB), f) == sizeof(MCB) && fread(inv, sizeof(inv), 1, f) == 1 && fread(&nc, 4, 1, f) == 1 && nc >= 0 && nc < 500;
+    if (ok) { chests.resize(nc); if (nc) ok = fread(chests.data(), sizeof(Chest), nc, f) == (size_t)nc; }
+    if (ok) { ok = fread(&mcT, 4, 1, f) == 1 && fread(&mcFood, 4, 1, f) == 1 && fread(&mcSeed, 4, 1, f) == 1; }
+    fclose(f); return ok;
+}
+
+// ---- physics ----
+static bool mcBoxHit(float x, float y, float z, float hw, float h)
+{
+    for (int xi = (int)floorf(x - hw); xi <= (int)floorf(x + hw); xi++) for (int zi = (int)floorf(z - hw); zi <= (int)floorf(z + hw); zi++)
+        for (int yi = (int)floorf(y); yi <= (int)floorf(y + h - 0.001f); yi++) if (isCube(mcGet(xi, yi, zi))) return true;
+    return false;
+}
+static void mcMoveBody(float& x, float& y, float& z, float& vx, float& vy, float& vz, float hw, float h, float dt, bool& ground)
+{
+    float mxv = fmaxf(fmaxf(fabsf(vx), fabsf(vz)), fabsf(vy)) * dt; int n = std::max(1, (int)ceilf(mxv / 0.35f)); float sdt = dt / n;
+    ground = false;
+    for (int i = 0; i < n; i++) {
+        y += vy * sdt; if (mcBoxHit(x, y, z, hw, h)) { y -= vy * sdt; if (vy < 0) ground = true; vy = 0; }
+        x += vx * sdt; if (mcBoxHit(x, y, z, hw, h)) { x -= vx * sdt; vx = 0; }
+        z += vz * sdt; if (mcBoxHit(x, y, z, hw, h)) { z -= vz * sdt; vz = 0; }
+    }
+}
+static void mcStepPlayer(Vector3 mv, float dt, bool jump)
+{
+    float fx = pos.x, fy = pos.y - 1.62f, fz = pos.z, vx = mv.x, vz = mv.z;
+    float vy0 = mcVy;
+    if (mcGround && jump) mcVy = 8.4f;
+    mcVy -= 27.0f * dt; if (mcVy < -40) mcVy = -40;
+    mcMoveBody(fx, fy, fz, vx, mcVy, vz, 0.3f, 1.8f, dt, mcGround);
+    if (mcGround && vy0 < -15.0f && mcVy == 0) { int dmg = (int)((-vy0 - 14.0f) * 5.0f); if (dmg > 0) { hp -= dmg; hurtT = 0.4f; PlaySound(sHurt); } }
+    if (mcGround && fabsf(vy0) < 0.01f) {}
+    pos.x = fx; pos.z = fz; pos.y = fy + 1.62f;
+    if (pos.y < -10) { pos.x = CX0 + 0.5f; pos.z = CZ0 + 0.5f; pos.y = SPAWN_Y + 1 + 1.62f; mcVy = 0; }
+}
+
+// ---- raycast ----
+static bool mcRaycast(Vector3 o, Vector3 d, float maxd, int& bx, int& by, int& bz, int& fx, int& fy, int& fz, float* dist = nullptr)
+{
+    int x = (int)floorf(o.x), y = (int)floorf(o.y), z = (int)floorf(o.z);
+    int sx = d.x > 0 ? 1 : -1, sy = d.y > 0 ? 1 : -1, sz = d.z > 0 ? 1 : -1;
+    float tdx = d.x != 0 ? fabsf(1.0f / d.x) : 1e9f, tdy = d.y != 0 ? fabsf(1.0f / d.y) : 1e9f, tdz = d.z != 0 ? fabsf(1.0f / d.z) : 1e9f;
+    float tmx = d.x != 0 ? ((d.x > 0 ? x + 1 - o.x : o.x - x) * tdx) : 1e9f, tmy = d.y != 0 ? ((d.y > 0 ? y + 1 - o.y : o.y - y) * tdy) : 1e9f, tmz = d.z != 0 ? ((d.z > 0 ? z + 1 - o.z : o.z - z) * tdz) : 1e9f;
+    float t = 0; fx = fy = fz = 0;
+    for (int i = 0; i < 200; i++) {
+        if (mcGet(x, y, z) != B_AIR) { bx = x; by = y; bz = z; if (dist) *dist = t; return true; }
+        if (tmx < tmy && tmx < tmz) { x += sx; t = tmx; tmx += tdx; fx = -sx; fy = 0; fz = 0; }
+        else if (tmy < tmz) { y += sy; t = tmy; tmy += tdy; fx = 0; fy = -sy; fz = 0; }
+        else { z += sz; t = tmz; tmz += tdz; fx = 0; fy = 0; fz = -sz; }
+        if (t > maxd) break;
+    }
+    return false;
+}
+
+// ---- recipes ----
+struct Recipe { std::string name; int st; std::vector<std::pair<int, int>> in; int outId, outN, special, sp; };
+static std::vector<Recipe> RECIPES;
+static void initRecipes()
+{
+    RECIPES.clear();
+    auto R = [&](const std::string& n, int st, std::vector<std::pair<int, int>> in, int oid, int on, int spc = 0, int sp = 0) { RECIPES.push_back(Recipe{ n, st, in, oid, on, spc, sp }); };
+    R("Доски x4", 0, { { B_LOG, 1 } }, B_PLANKS, 4); R("Палки x4", 0, { { B_PLANKS, 2 } }, I_STICK, 4);
+    R("Верстак", 0, { { B_PLANKS, 4 } }, B_TABLE, 1); R("Факелы x4", 0, { { I_STICK, 1 }, { I_COAL, 1 } }, B_TORCH, 4);
+    R("Печь", 0, { { B_COBBLE, 8 } }, B_FURNACE, 1); R("Сундук", 0, { { B_PLANKS, 8 } }, B_CHEST, 1); R("Хлеб", 0, { { I_WHEAT, 3 } }, I_BREAD, 1);
+    R("Запасы еды x2 (для основной игры)", 0, { { I_BREAD, 2 } }, 0, 2, 3, 0);
+    static const int MAT[4] = { B_PLANKS, B_COBBLE, I_INGOT, I_DIAMOND };
+    static const int NMAT[5] = { 3, 3, 1, 2, 2 }; static const int NST[5] = { 2, 2, 2, 1, 2 };
+    for (int ti = 0; ti < 4; ti++) for (int ty = 0; ty < 5; ty++)
+        R(itemName(I_TOOL + ty * 4 + ti), 1, { { MAT[ti], NMAT[ty] }, { I_STICK, NST[ty] } }, I_TOOL + ty * 4 + ti, 1);
+    R("Лук", 1, { { I_STICK, 3 }, { I_WOOL, 3 } }, I_BOW, 1); R("Стрелы x4", 1, { { I_STICK, 1 }, { I_COAL, 1 } }, I_ARROW, 4);
+    R("Кровать", 1, { { I_WOOL, 3 }, { B_PLANKS, 3 } }, B_BED, 1); R("Стекло x2", 2, { { B_SAND, 2 }, { I_COAL, 1 } }, B_GLASS, 2);
+    R("Железо x2 (выплавка)", 2, { { I_IRONORE, 2 }, { I_COAL, 1 } }, I_INGOT, 2); R("Жареное мясо x2", 2, { { I_RAW, 2 }, { I_COAL, 1 } }, I_COOKED, 2);
+    R("Уголь (из брёвен)", 2, { { B_LOG, 2 } }, I_COAL, 1);
+    R("ОРУЖИЕ: Пистолет", 1, { { I_INGOT, 6 }, { B_PLANKS, 2 } }, 0, 1, 1, 0); R("ОРУЖИЕ: Дробовик", 1, { { I_INGOT, 10 }, { B_PLANKS, 4 } }, 0, 1, 1, 1);
+    R("ОРУЖИЕ: Револьвер", 1, { { I_INGOT, 12 }, { I_DIAMOND, 1 } }, 0, 1, 1, 2); R("ОРУЖИЕ: Пистолет-пулемёт", 1, { { I_INGOT, 14 }, { B_PLANKS, 2 } }, 0, 1, 1, 3);
+    R("ОРУЖИЕ: Автомат", 1, { { I_INGOT, 20 }, { B_PLANKS, 4 }, { I_DIAMOND, 2 } }, 0, 1, 1, 4); R("ОРУЖИЕ: Пулемёт", 1, { { I_INGOT, 30 }, { I_DIAMOND, 8 } }, 0, 1, 1, 5);
+    R("ОРУЖИЕ: Снайперская винтовка", 1, { { I_INGOT, 16 }, { B_PLANKS, 6 }, { I_DIAMOND, 5 } }, 0, 1, 1, 6);
+    R("Патроны 9 мм x24", 1, { { I_INGOT, 2 }, { I_COAL, 2 } }, 0, 24, 2, 0); R("Патроны для дробовика x6", 1, { { I_INGOT, 2 }, { I_COAL, 1 } }, 0, 6, 2, 1);
+    R("Винтовочные патроны x30", 1, { { I_INGOT, 3 }, { I_COAL, 2 } }, 0, 30, 2, 2); R("Патроны магнум x8", 1, { { I_INGOT, 3 }, { I_DIAMOND, 1 } }, 0, 8, 2, 3);
+}
+static bool nearBlock(int b, int rad)
+{
+    int px = (int)floorf(pos.x), py = (int)floorf(pos.y - 1.0f), pz = (int)floorf(pos.z);
+    for (int dx = -rad; dx <= rad; dx++) for (int dy = -rad; dy <= rad; dy++) for (int dz = -rad; dz <= rad; dz++) if (mcGet(px + dx, py + dy, pz + dz) == b) return true;
+    return false;
+}
+static bool canCraft(const Recipe& r, bool nt, bool nf)
+{
+    if (r.st == 1 && !nt) return false; if (r.st == 2 && !nf) return false;
+    for (auto& in : r.in) if (countItem(in.first) < in.second) return false;
+    return true;
+}
+static void doCraft(const Recipe& r)
+{
+    for (auto& in : r.in) takeItem(in.first, in.second);
+    if (r.special == 0) { if (!addItem(r.outId, r.outN)) notify("Инвентарь полон!", 2.0f); }
+    else if (r.special == 1) giveWeapon(r.sp, true);
+    else if (r.special == 2) { ammoRes[r.sp] += r.outN; notify("Патроны изготовлены.", 2.0f); }
+    else if (r.special == 3) { rations += r.outN; notify("Запасы еды для основной игры: +" + std::to_string(r.outN), 2.5f); }
+    PlaySound(sCoin);
+}
+
+// ---- mobs ----
+static void mcSpawnMob(int type, float x, float z)
+{
+    McMob m = {}; m.type = type; m.x = x; m.z = z; m.y = (float)mcSurface((int)x, (int)z) + 1.0f; m.hp = type == 0 ? 20.0f : (type == 1 ? 10.0f : 8.0f); m.face = frand() * 6.28f; m.tx = x; m.tz = z;
+    mobs.push_back(m);
+}
+static float mcDaylight() { return Clamp(sinf(mcT * 6.2832f) * 1.6f + 0.4f, 0.0f, 1.0f); }
+static void mcHurtMob(size_t i, float dmg, Vector3 from)
+{
+    McMob& m = mobs[i]; m.hp -= dmg; m.hurt = 0.3f; hitMark = 0.2f;
+    float dx = m.x - from.x, dz = m.z - from.z, d = sqrtf(dx * dx + dz * dz) + 0.001f; m.vx += dx / d * 5.0f; m.vz += dz / d * 5.0f; m.vy = 4.0f;
+    if (m.type != 0) m.wt = -3.0f;
+    if (m.hp <= 0) {
+        if (m.type == 0) { kills++; totalKills++; if (frand() < 0.35f) addItem(I_ARROW, 1 + GetRandomValue(0, 2)); if (frand() < 0.15f) addItem(I_COAL, 1); }
+        else { addItem(I_RAW, 1 + GetRandomValue(0, 2)); if (m.type == 2) addItem(I_WOOL, 1 + GetRandomValue(0, 1)); notify("Добыча получена.", 1.5f); }
+        mobs.erase(mobs.begin() + i);
+    }
+}
+static int mcMobRay(Vector3 o, Vector3 d, float maxT, float* tOut)
+{
+    int bi = -1; float best = maxT;
+    for (size_t i = 0; i < mobs.size(); i++) {
+        float h = mobs[i].type == 0 ? 1.8f : 0.9f, r = mobs[i].type == 0 ? 0.6f : 0.55f;
+        Vector3 v = { mobs[i].x - o.x, mobs[i].y + h * 0.5f - o.y, mobs[i].z - o.z };
+        float tt = Vector3DotProduct(v, d); if (tt < 0 || tt > best) continue;
+        Vector3 perp = Vector3Subtract(v, Vector3Scale(d, tt));
+        if (Vector3Length(perp) < r) { best = tt; bi = (int)i; }
+    }
+    if (tOut) *tOut = best; return bi;
+}
+static void mcGunPellet(Vector3 d, const Weapon& w)
+{
+    int bx, by, bz, fx, fy, fz; float bd = w.range;
+    if (mcRaycast(pos, d, w.range, bx, by, bz, fx, fy, fz, &bd)) {}
+    float tt; int mi = mcMobRay(pos, d, bd, &tt);
+    if (mi >= 0) mcHurtMob(mi, w.dmg * Clamp(1.3f - tt / w.range, 0.25f, 1.0f) * 0.6f, pos);
+}
+static void mcUpdateMobs(float dt)
+{
+    float dl = mcDaylight(); bool night = dl < 0.3f;
+    spawnT2 -= dt;
+    if (spawnT2 <= 0) {
+        spawnT2 = 2.5f; int nz = 0, na = 0; for (auto& m : mobs) { if (m.type == 0) nz++; else na++; }
+        if (night && nz < 9) { float a = frand() * 6.283f, d = 18 + frand() * 16; float x = pos.x + cosf(a) * d, z = pos.z + sinf(a) * d; if (x > 2 && z > 2 && x < MW - 2 && z < MD - 2) { int sy = mcSurface((int)x, (int)z); int b = mcGet((int)x, sy, (int)z); if (b == B_GRASS || b == B_DIRT || b == B_SAND || b == B_STONE) mcSpawnMob(0, x, z); } }
+        if (!night && na < 10) { float a = frand() * 6.283f, d = 20 + frand() * 25; float x = pos.x + cosf(a) * d, z = pos.z + sinf(a) * d; if (x > 2 && z > 2 && x < MW - 2 && z < MD - 2 && mcGet((int)x, mcSurface((int)x, (int)z), (int)z) == B_GRASS) mcSpawnMob(1 + GetRandomValue(0, 1), x, z); }
+    }
+    for (size_t i = 0; i < mobs.size();) {
+        McMob& m = mobs[i]; m.hurt = fmaxf(0, m.hurt - dt); m.atk = fmaxf(0, m.atk - dt);
+        float dx = pos.x - m.x, dz = pos.z - m.z, dist = sqrtf(dx * dx + dz * dz);
+        float wx = 0, wz = 0;
+        if (m.type == 0) {
+            if (!night) { m.hp -= 2.5f * dt; if (m.hp <= 0) { mobs.erase(mobs.begin() + i); continue; } }
+            if (dist > 70) { mobs.erase(mobs.begin() + i); continue; }
+            if (dist < 30 && dist > 0.9f) { wx = dx / dist * 2.7f; wz = dz / dist * 2.7f; m.face = atan2f(dx, dz); }
+            if (dist < 1.4f && fabsf(pos.y - 1.62f - m.y) < 1.6f && m.atk <= 0) { m.atk = 1.0f; hp -= 10; hurtT = 0.4f; PlaySound(sHurt); }
+        } else {
+            m.wt -= dt;
+            if (m.wt <= 0) { m.tx = m.x + (frand() - 0.5f) * 12; m.tz = m.z + (frand() - 0.5f) * 12; m.wt = 3 + frand() * 4; }
+            float tx = m.tx - m.x, tz = m.tz - m.z, td = sqrtf(tx * tx + tz * tz);
+            float sp = m.wt < 0 ? 2.5f : 0.9f;
+            if (td > 0.4f) { wx = tx / td * sp; wz = tz / td * sp; m.face = atan2f(tx, tz); }
+        }
+        m.vx = Lerp(m.vx, wx, Clamp(dt * 8, 0, 1)); m.vz = Lerp(m.vz, wz, Clamp(dt * 8, 0, 1));
+        if (m.ground && (fabsf(wx) + fabsf(wz)) > 0.1f && mcBoxHit(m.x + wx * 0.12f, m.y + 0.05f, m.z + wz * 0.12f, 0.3f, 0.8f)) m.vy = 7.6f;
+        m.vy -= 27.0f * dt;
+        mcMoveBody(m.x, m.y, m.z, m.vx, m.vy, m.vz, 0.3f, m.type == 0 ? 1.8f : 0.9f, dt, m.ground);
+        if (m.y < -5) { mobs.erase(mobs.begin() + i); continue; }
+        i++;
+    }
+}
+
+// ---- enter / world update ----
+static void mcOpenUI(int mode, int chestIdx) { mcUiMode = mode; mcChest = chestIdx; recScroll = 0; st = ST_MCUI; EnableCursor(); }
+static void mcEnter()
+{
+    if (!mcReady) {
+        initBlocks(); initRecipes();
+        if (!mcLoad()) mcGenerate();
+        mcRebuildSpecials();
+        for (int cx = 0; cx < 8; cx++) for (int cz = 0; cz < 8; cz++) { chunkLoaded[cx][cz] = false; mcBuildChunk(cx, cz); }
+        mobs.clear();
+        for (int i = 0; i < 14; i++) { float x = 8 + frand() * (MW - 16), z = 8 + frand() * (MD - 16); if (mcGet((int)x, mcSurface((int)x, (int)z), (int)z) == B_GRASS) mcSpawnMob(1 + GetRandomValue(0, 1), x, z); }
+        mcReady = true;
+    }
+    teleport(L_MC, CX0 + 0.5f, CZ0 - 2.5f, 3.14159f);
+    pos.y = SPAWN_Y + 1 + 1.62f; mcVy = 0; gunUp = false; mineT = 0;
+}
+static void mcDropBlock(int b, int held, int x, int y, int z)
+{
+    bool ok = canHarvest(b, held);
+    switch (b) {
+    case B_GRASS: case B_FARM: addItem(B_DIRT, 1); break;
+    case B_STONE: if (ok) addItem(B_COBBLE, 1); break;
+    case B_COBBLE: case B_FURNACE: if (ok) addItem(b, 1); break;
+    case B_COAL: if (ok) addItem(I_COAL, 1); break;
+    case B_IRON: if (ok) addItem(I_IRONORE, 1); break;
+    case B_DIAM: if (ok) { addItem(I_DIAMOND, 1); notify("Алмаз!", 2.0f); } break;
+    case B_LEAVES: if (frand() < 0.08f) addItem(I_APPLE, 1); else if (frand() < 0.2f) addItem(I_STICK, 1); break;
+    case B_GLASS: case B_FLOWER: break;
+    case B_WHEAT0: case B_WHEAT1: case B_WHEAT2: addItem(I_SEEDS, 1); break;
+    case B_WHEAT3: addItem(I_WHEAT, 1); addItem(I_SEEDS, 1 + GetRandomValue(0, 1)); break;
+    case B_CHEST:
+        for (size_t i = 0; i < chests.size(); i++) if (chests[i].x == x && chests[i].y == y && chests[i].z == z) { for (auto& s2 : chests[i].s) if (s2.id) addItem(s2.id, s2.n); chests.erase(chests.begin() + i); break; }
+        addItem(B_CHEST, 1); break;
+    default: addItem(b, 1); break;
+    }
+}
+static void mcUpdateWorld(float dt, bool sprinting)
+{
+    mcT += dt / 420.0f; if (mcT >= 1.0f) mcT -= 1.0f;
+    mcFood -= dt * (sprinting ? 0.30f : 0.09f); mcFood = Clamp(mcFood, 0.0f, 100.0f);
+    if (mcFood <= 0) { static float starve = 0; starve += dt; if (starve > 1.0f) { starve = 0; hp -= 3; hurtT = 0.3f; } }
+    else if (mcFood > 75 && hp < 100 && hp > 0) { static float regen = 0; regen += dt; if (regen > 1.2f) { regen = 0; hp = std::min(100, hp + 3); } }
+    for (int k = 0; k < 9; k++) if (IsKeyPressed(KEY_ONE + k)) { sel = k; gunUp = false; }
+    { float wh = GetMouseWheelMove(); if (wh != 0 && !gunUp) sel = (sel + (wh > 0 ? 8 : 1)) % 9; }
+    if (IsKeyPressed(KEY_I) || IsKeyPressed(KEY_C)) { mcOpenUI(0, -1); return; }
+    atkCd = fmaxf(0, atkCd - dt); bowCd = fmaxf(0, bowCd - dt);
+    Vector3 f = fwdVec(); Vector3 eye = pos;
+    int bx, by, bz, fx, fy, fz; float bdist = 6.0f;
+    tgtHit = !camUp && mcRaycast(eye, f, 5.5f, bx, by, bz, fx, fy, fz, &bdist);
+    if (tgtHit) { tgtX = bx; tgtY = by; tgtZ = bz; tgtFX = fx; tgtFY = fy; tgtFZ = fz; }
+    Stack& hs = inv[sel];
+    if (!gunUp && !camUp) {
+        // attack mob
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && atkCd <= 0) {
+            float tt; int mi = mcMobRay(eye, f, 3.6f, &tt);
+            if (mi >= 0 && (!tgtHit || tt < bdist)) {
+                int ty, ti; float dmg = 1.0f; if (toolOf(hs.id, ty, ti)) { static const float D[5] = { 2.5f, 3.5f, 2.0f, 4.0f, 1.5f }; dmg = D[ty] + ti * (ty == 3 ? 1.0f : 0.8f) + (ty == 3 ? 0 : 0); }
+                mcHurtMob(mi, dmg, eye); atkCd = 0.45f; PlaySound(sShutter);
+            }
+        }
+        // mine
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && tgtHit) {
+            int b = mcGet(tgtX, tgtY, tgtZ);
+            if (mineX != tgtX || mineY != tgtY || mineZ != tgtZ) { mineX = tgtX; mineY = tgtY; mineZ = tgtZ; mineT = 0; }
+            mineT += dt;
+            if (mineT >= mineTime(b, hs.id)) {
+                mcDropBlock(b, hs.id, tgtX, tgtY, tgtZ);
+                mcSet(tgtX, tgtY, tgtZ, B_AIR);
+                int up = mcGet(tgtX, tgtY + 1, tgtZ);
+                if (isSpecial(up) && up != B_BED) { mcDropBlock(up, 0, tgtX, tgtY + 1, tgtZ); mcSet(tgtX, tgtY + 1, tgtZ, B_AIR); }
+                SetSoundPitch(sStep, 0.6f); PlaySound(sStep); mineT = 0; mineX = -1;
+            }
+        } else mineT = 0;
+        // use / place
+        if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+            int tb = tgtHit ? mcGet(tgtX, tgtY, tgtZ) : 0;
+            int ty, ti; bool tool = toolOf(hs.id, ty, ti);
+            if (tgtHit && tb == B_CHEST) { for (size_t i = 0; i < chests.size(); i++) if (chests[i].x == tgtX && chests[i].y == tgtY && chests[i].z == tgtZ) { mcOpenUI(1, (int)i); return; } }
+            else if (tgtHit && (tb == B_TABLE || tb == B_FURNACE)) { mcOpenUI(0, -1); return; }
+            else if (tgtHit && tb == B_BED) {
+                if (mcDaylight() < 0.35f) { mcT = 0.02f; mobs.erase(std::remove_if(mobs.begin(), mobs.end(), [](const McMob& m) { return m.type == 0; }), mobs.end()); notify("Вы поспали. Наступило утро.", 3.0f); hp = std::min(100, hp + 20); }
+                else notify("Спать можно только ночью.", 2.0f);
+            }
+            else if (hs.id == I_BOW && bowCd <= 0 && countItem(I_ARROW) > 0) {
+                takeItem(I_ARROW, 1); bowCd = 0.8f; PlaySound(sShutter);
+                float tt; int mi = mcMobRay(eye, f, 45.0f, &tt); float bd2 = 45; int a1, a2, a3, a4, a5, a6; mcRaycast(eye, f, 45.0f, a1, a2, a3, a4, a5, a6, &bd2);
+                if (mi >= 0 && tt < bd2) mcHurtMob(mi, 7.0f, eye);
+            }
+            else if (foodValue(hs.id) > 0 && mcFood < 96) { mcFood = fminf(100, mcFood + foodValue(hs.id)); hs.n--; if (hs.n <= 0) hs.id = 0; PlaySound(sCoin); }
+            else if (tool && ty == 4 && tgtHit && (tb == B_GRASS || tb == B_DIRT) && mcGet(tgtX, tgtY + 1, tgtZ) == B_AIR) { mcSet(tgtX, tgtY, tgtZ, B_FARM); SetSoundPitch(sStep, 0.8f); PlaySound(sStep); }
+            else if (hs.id == I_SEEDS && tgtHit && tb == B_FARM && mcGet(tgtX, tgtY + 1, tgtZ) == B_AIR) { mcSet(tgtX, tgtY + 1, tgtZ, B_WHEAT0); hs.n--; if (hs.n <= 0) hs.id = 0; PlaySound(sBlip); }
+            else if (isPlaceable(hs.id) && tgtHit) {
+                int px = tgtX + tgtFX, py = tgtY + tgtFY, pz = tgtZ + tgtFZ;
+                bool free = mcGet(px, py, pz) == B_AIR;
+                float feet = pos.y - 1.62f;
+                bool hit = isCube(hs.id) && (px + 1 > pos.x - 0.3f && px < pos.x + 0.3f && pz + 1 > pos.z - 0.3f && pz < pos.z + 0.3f && py + 1 > feet && py < feet + 1.8f);
+                if (free && !hit) {
+                    mcSet(px, py, pz, hs.id);
+                    if (hs.id == B_CHEST) { Chest ch; memset(&ch, 0, sizeof(ch)); ch.x = px; ch.y = py; ch.z = pz; chests.push_back(ch); }
+                    hs.n--; if (hs.n <= 0) hs.id = 0; SetSoundPitch(sStep, 1.2f); PlaySound(sStep);
+                }
+            }
+        }
+    }
+    // crops
+    cropT += dt;
+    if (cropT > 2.0f) {
+        cropT = 0;
+        for (size_t i = 0; i < specials.size(); i++) { Sp sp = specials[i]; int b = mcGet(sp.x, sp.y, sp.z); if (b >= B_WHEAT0 && b < B_WHEAT3 && frand() < 0.12f && mcGet(sp.x, sp.y - 1, sp.z) == B_FARM) MCB[mcIdx(sp.x, sp.y, sp.z)] = (unsigned char)(b + 1); }
+    }
+    mcUpdateMobs(dt);
+    saveT += dt; if (saveT > 90.0f) { saveT = 0; mcSave(); }
+    int rb = 0; for (int cx = 0; cx < 8 && rb < 3; cx++) for (int cz = 0; cz < 8 && rb < 3; cz++) if (chunkDirty[cx][cz]) { mcBuildChunk(cx, cz); rb++; }
+}
+
 struct LC { Vector3 p, c; };
 static void sunLight(Vector3* lp, Vector3* lc, Vector3 col)
 {
@@ -988,6 +1530,20 @@ static void setupLightsDream(Loc l, float t, Vector3* lp, Vector3* lc, Vector3& 
         std::sort(c.begin(), c.end(), [](const LC& a, const LC& b) { return Vector3DistanceSqr(a.p, pos) < Vector3DistanceSqr(b.p, pos); });
         for (int i = 0; i < 3; i++) { lp[i] = c[i].p; lc[i] = c[i].c; }
         lp[3] = Vector3{ 490, 1.3f, -9.0f }; lc[3] = Vector3{ 1.2f, 0.4f, 2.0f }; break; }
+    case L_MC: {
+        float a = mcT * 6.2832f, sy = sinf(a), dl = mcDaylight();
+        amb = Vector3Lerp(Vector3{ 0.05f, 0.06f, 0.12f }, Vector3{ 0.52f, 0.57f, 0.68f }, dl);
+        Vector3 fc = Vector3Lerp(Vector3{ 0.02f, 0.03f, 0.07f }, Vector3{ 0.62f, 0.78f, 0.95f }, dl);
+        float dusk = Clamp(1.0f - fabsf(sy) * 4.0f, 0.0f, 1.0f) * 0.6f; fc = Vector3Lerp(fc, Vector3{ 0.95f, 0.5f, 0.3f }, dusk);
+        fogC = fc; fogK = 0.011f + (1.0f - dl) * 0.012f; skyCol = Col((int)(fc.x * 255), (int)(fc.y * 255), (int)(fc.z * 255));
+        if (sy > -0.05f) { lp[0] = Vector3{ pos.x + cosf(a) * 70, pos.y + sy * 70, pos.z + 25 }; lc[0] = Vector3Scale(Vector3{ 1.0f, 0.95f, 0.8f }, 2200.0f * dl); }
+        else { lp[0] = Vector3{ pos.x - cosf(a) * 70, pos.y - sy * 70, pos.z + 25 }; lc[0] = Vector3Scale(Vector3{ 0.5f, 0.6f, 1.0f }, 450.0f); }
+        std::vector<LC> c;
+        for (auto& sp : specials) if (MCB[mcIdx(sp.x, sp.y, sp.z)] == B_TORCH && fabsf(sp.x - pos.x) < 22 && fabsf(sp.z - pos.z) < 22)
+            c.push_back({ Vector3{ sp.x + 0.5f, sp.y + 0.9f, sp.z + 0.5f }, Vector3Scale(Vector3{ 3.4f, 2.2f, 0.8f }, 0.9f + 0.1f * sinf(t * 12.0f + sp.x)) });
+        std::sort(c.begin(), c.end(), [](const LC& a2, const LC& b2) { return Vector3DistanceSqr(a2.p, pos) < Vector3DistanceSqr(b2.p, pos); });
+        for (int i = 0; i < 3 && i < (int)c.size(); i++) { lp[i + 1] = c[i].p; lc[i + 1] = c[i].c; }
+        break; }
     case L_REALM: {
         const Theme& th = THEMES[realmIdx % 7];
         amb = th.amb; fogK = th.fogK; fogC = th.fogC; skyCol = th.sky;
@@ -1093,7 +1649,7 @@ static void updateRealm(float dt)
 }
 // ---- quests ----
 static const char* QN[10] = { "Репортёр", "Фермер", "Свидетель", "Охотник", "Арсенал", "Вечный путь I", "Вечный путь II", "Мясник", "Фотограф", "Выживший" };
-static const char* QD[10] = { "Опубликуйте 3 репортажа в блоге", "Получите ключ от подвала на ферме", "Увидьте атомный взрыв в городе до катастрофы", "Убейте 30 врагов", "Соберите 5 видов оружия", "Дойдите до 4-го мира на бесконечной дороге", "Дойдите до 8-го мира на дороге", "Убейте 200 врагов", "Сфотографируйте 5 аномалий", "Доживите до 5-го дня" };
+static const char* QD[10] = { "Опубликуйте 3 репортажа в блоге", "Откройте древний портал в мире кубов (5 алмазов)", "Увидьте атомный взрыв в городе до катастрофы", "Убейте 30 врагов", "Соберите 5 видов оружия", "Дойдите до 4-го мира на бесконечной дороге", "Дойдите до 8-го мира на дороге", "Убейте 200 врагов", "Сфотографируйте 5 аномалий", "Доживите до 5-го дня" };
 static const int QG[10] = { 3, 1, 1, 30, 5, 4, 8, 200, 5, 5 };
 static const char* QR[10] = { "+80 руб.", "+100 руб.", "+50 руб. и аптечка", "+патроны", "+патроны к винтовке", "+150 руб.", "+400 руб.", "+500 руб.", "+100 руб.", "+120 руб." };
 static int questProg(int i)
@@ -1695,6 +2251,58 @@ static void drawRealm(float t)
     if (th.sun.x > 0) drawSky(t, (int)(th.sun.x * 255), (int)(th.sun.y * 255), (int)(th.sun.z * 255));
 }
 
+static void drawAnimal(const McMob& m, float t)
+{
+    bool pig = m.type == 1; Color c = pig ? Col(240, 160, 170) : Col(238, 238, 230);
+    rlPushMatrix(); rlTranslatef(m.x, m.y, m.z); rlRotatef(m.face * RAD2DEG, 0, 1, 0);
+    float b = sinf(t * 3 + m.x) * 0.02f;
+    DrawCube(Vector3{ 0, 0.55f + b, 0 }, 0.55f, 0.55f, 0.95f, Col(c.r, c.g, c.b, M_PLAIN));
+    DrawCube(Vector3{ 0, 0.65f + b, 0.6f }, 0.4f, 0.4f, 0.4f, pig ? Col(245, 170, 180, M_PLAIN) : Col(70, 62, 58, M_PLAIN));
+    for (int k = 0; k < 4; k++) DrawCube(Vector3{ (k % 2 ? 0.2f : -0.2f), 0.2f, (k / 2 ? 0.3f : -0.3f) }, 0.14f, 0.4f, 0.14f, pig ? Col(225, 140, 150, M_PLAIN) : Col(70, 62, 58, M_PLAIN));
+    rlPopMatrix();
+}
+
+static void drawMC(float t)
+{
+    float a = mcT * 6.2832f, sy = sinf(a), dl = mcDaylight();
+    if (sy > -0.15f) B(pos.x + cosf(a) * 95, pos.y + sy * 95, pos.z + 25, 9, 9, 9, 255, 240, 170, M_EMIT);
+    if (sy < 0.15f) B(pos.x - cosf(a) * 95, pos.y - sy * 95, pos.z + 25, 7, 7, 7, 220, 230, 255, M_EMIT);
+    if (dl < 0.2f) for (int i = 0; i < 80; i++) {
+        float ax = hsh((float)i, 1.0f) * 6.283f, ay = 0.15f + hsh((float)i, 2.0f) * 0.85f;
+        B(pos.x + cosf(ax) * 110 * (1 - ay * 0.4f), pos.y + ay * 110, pos.z + sinf(ax) * 110 * (1 - ay * 0.4f), 0.7f, 0.7f, 0.7f, 255, 255, 240, M_EMIT);
+    }
+    for (int i = 0; i < 8; i++) { float bx = fmodf(hsh((float)i, 5.0f) * 200.0f + t * 1.2f, 200.0f) - 100.0f; B(pos.x + bx, 78, pos.z + (hsh((float)i, 6.0f) - 0.5f) * 200, 24, 3, 12, 250, 250, 255, M_PLAIN); }
+    rlDrawRenderBatchActive(); rlDisableBackfaceCulling();
+    for (int cx = 0; cx < 8; cx++) for (int cz = 0; cz < 8; cz++) {
+        if (!chunkLoaded[cx][cz]) continue;
+        float dx = cx * 16 + 8 - pos.x, dz = cz * 16 + 8 - pos.z; if (dx * dx + dz * dz > 120.0f * 120.0f) continue;
+        DrawMesh(chunkMesh[cx][cz], mcMat, MatrixIdentity());
+    }
+    rlEnableBackfaceCulling();
+    for (auto& sp : specials) {
+        if (fabsf(sp.x - pos.x) > 55 || fabsf(sp.z - pos.z) > 55) continue;
+        int b = MCB[mcIdx(sp.x, sp.y, sp.z)]; float cx = sp.x + 0.5f, cz = sp.z + 0.5f, y = (float)sp.y;
+        if (b == B_TORCH) { B(cx, y + 0.35f, cz, 0.12f, 0.7f, 0.12f, 120, 85, 45, M_WOOD); B(cx, y + 0.78f + 0.02f * sinf(t * 14 + sp.x), cz, 0.17f, 0.2f, 0.17f, 255, 190, 70, M_EMIT); }
+        else if (b >= B_WHEAT0 && b <= B_WHEAT3) {
+            int st2 = b - B_WHEAT0; float h = 0.25f + 0.22f * st2; int r = st2 == 3 ? 225 : 90 + st2 * 30, g = st2 == 3 ? 190 : 170 - st2 * 10, bl = st2 == 3 ? 60 : 50;
+            for (int k = 0; k < 4; k++) B(cx + (k % 2 ? 0.25f : -0.25f), y + h / 2, cz + (k / 2 ? 0.25f : -0.25f), 0.12f, h, 0.12f, r, g, bl, M_PLAIN);
+        }
+        else if (b == B_FLOWER) { B(cx, y + 0.2f, cz, 0.05f, 0.4f, 0.05f, 60, 140, 50, M_PLAIN); float h2 = hsh((float)sp.x, (float)sp.z); B(cx, y + 0.45f, cz, 0.18f, 0.18f, 0.18f, h2 < 0.5f ? 240 : 250, h2 < 0.5f ? 70 : 220, h2 < 0.5f ? 90 : 60, M_PLAIN); }
+        else if (b == B_BED) { B(cx, y + 0.28f, cz, 1.0f, 0.56f, 1.0f, 190, 40, 40, M_PLAIN); B(cx, y + 0.6f, cz - 0.25f, 0.7f, 0.12f, 0.3f, 235, 235, 235, M_PLAIN); }
+    }
+    for (auto& m : mobs) {
+        if (fabsf(m.x - pos.x) > 70 || fabsf(m.z - pos.z) > 70) continue;
+        if (m.type == 0) {
+            Guest g; g.mutant = true; g.tell = 0.9f; g.skin = 3; g.hair = 4; g.shirt = 2; g.spot = (int)(m.x * 5);
+            rlPushMatrix(); rlTranslatef(0, m.y, 0); drawPerson(m.x, m.z, m.x + sinf(m.face), m.z + cosf(m.face), g, t, 1.0f, true); rlPopMatrix();
+        } else drawAnimal(m, t);
+    }
+    if (tgtHit && st == ST_PLAY && !gunUp && !camUp) {
+        DrawCubeWires(Vector3{ tgtX + 0.5f, tgtY + 0.5f, tgtZ + 0.5f }, 1.01f, 1.01f, 1.01f, Col(0, 0, 0, 200));
+    }
+    rlPushMatrix(); rlTranslatef(0, (float)(SPAWN_Y + 1), 0); drawPortal(CX0 - 6.0f, CZ0 - 6.0f, 0, t, 70, 130, 255, 2.4f, 0.8f); rlPopMatrix();
+}
+
 static void drawStairs(float t)
 {
     Color wl = Col(150, 160, 140, M_PAPER);
@@ -1859,6 +2467,7 @@ static void drawWorld(float t)
     case L_CASTLE: drawCastle(t); break;
     case L_CITY: drawStreet(t); break;
     case L_REALM: drawRealm(t); break;
+    case L_MC: drawMC(t); break;
     }
 }
 
@@ -2024,6 +2633,7 @@ static float TC(const std::string& s, float cx, float y, float size, Color c)
     return m.x;
 }
 
+static void mcDrawHUD(int sw, int sh, float fs);
 static void drawHUD(int sw, int sh, float fs)
 {
     if (st == ST_PLAY) {
@@ -2043,7 +2653,7 @@ static void drawHUD(int sw, int sh, float fs)
         }
         if (!camUp) { DrawRectangle(sw / 2 - 2, sh / 2 - 2, 4, 4, Col(220, 220, 220, 150)); }
         {
-            const char* LN[12] = { "Квартира", "Лестничная клетка", "Улица", "Магазин", "Мир 2: Ферма", "Мир 2: Дом на холме", "Мир 3: Подвал", "Мир 3: Утренний лес", "Мир 4: Лабиринт", "Мир 4: Замок", "Мир 5: Город", "Бесконечный путь" };
+            const char* LN[13] = { "Квартира", "Лестничная клетка", "Улица", "Магазин", "Мир 2: Ферма", "Мир 2: Дом на холме", "Мир 3: Подвал", "Мир 3: Утренний лес", "Мир 4: Лабиринт", "Мир 4: Замок", "Мир 5: Город", "Бесконечный путь", "Мир кубов" };
             float by = sh - fs * 6.6f;
             T(loc == L_REALM ? TextFormat("Мир %d: %s", 6 + realmIdx, THEMES[realmIdx % 7].name) : (loc == L_STAIRS ? TextFormat("%s, %d этаж", LN[loc], floorNo) : LN[loc]), 16, by, fs * 0.85f, Col(170, 170, 160));
             DrawRectangle(16, (int)(by + fs * 1.25f), (int)(fs * 8), (int)(fs * 0.8f), Col(50, 20, 20, 200));
@@ -2061,9 +2671,11 @@ static void drawHUD(int sw, int sh, float fs)
             else if (loc == L_MAZE) q = "Выберитесь из лабиринта — замок на востоке.";
             else if (loc == L_CASTLE) q = "В конце зала — красная дверь.";
             else if (loc == L_CITY && cityPhase == 1) q = "Вернитесь к красной двери!";
+            else if (loc == L_MC) q = "Мир кубов: I — инвентарь и крафт. Добудьте 5 алмазов для древнего портала.";
             else if (loc == L_REALM) q = "Дойдите до двери в конце дороги. Орды зомби! Tab — квесты.";
             if (!q.empty()) T(q, sw - 16 - MeasureTextEx(font, q.c_str(), fs * 0.85f, 1).x, 12 + fs * 1.4f, fs * 0.85f, Col(150, 220, 160));
         }
+        if (loc == L_MC) mcDrawHUD(sw, sh, fs);
         if (gunUp && !camUp) { Color cc = hitMark > 0 ? Col(255, 60, 50, 230) : Col(255, 255, 255, 170); DrawRectangle(sw / 2 - 1, sh / 2 - 8, 2, 16, cc); DrawRectangle(sw / 2 - 8, sh / 2 - 1, 16, 2, cc); }
     }
 }
@@ -2079,6 +2691,109 @@ static void drawCentered(const std::string& title, const std::string& body, cons
 // ----------------------------------------------------------------------------
 //  Main
 // ----------------------------------------------------------------------------
+
+struct UiL { float ss, gap, ix, iy, cx, cy, rx, ry, rw, rh; };
+static UiL uiL(int sw, int sh, float fs) { UiL L; L.ss = fs * 2.0f; L.gap = 4; L.ix = sw * 0.05f; L.iy = sh * 0.45f; L.cx = sw * 0.05f; L.cy = sh * 0.14f; L.rx = sw * 0.50f; L.ry = sh * 0.14f; L.rw = sw * 0.45f; L.rh = fs * 1.35f; return L; }
+static Rectangle uiInvRect(const UiL& L, int i) { int row = i < 9 ? 3 : (i - 9) / 9, col = i < 9 ? i : (i - 9) % 9; return Rectangle{ L.ix + col * (L.ss + L.gap), L.iy + row * (L.ss + L.gap) + (i < 9 ? 10.0f : 0.0f), L.ss, L.ss }; }
+static Rectangle uiChestRect(const UiL& L, int j) { return Rectangle{ L.cx + (j % 9) * (L.ss + L.gap), L.cy + (j / 9) * (L.ss + L.gap), L.ss, L.ss }; }
+static Stack* uiSlotAt(const UiL& L, float mx, float my)
+{
+    Vector2 m = { mx, my };
+    for (int i = 0; i < 36; i++) if (CheckCollisionPointRec(m, uiInvRect(L, i))) return &inv[i];
+    if (mcUiMode == 1 && mcChest >= 0 && mcChest < (int)chests.size()) for (int j = 0; j < 27; j++) if (CheckCollisionPointRec(m, uiChestRect(L, j))) return &chests[mcChest].s[j];
+    return nullptr;
+}
+static void mcUiClose()
+{
+    if (cursorStack.id) { addItem(cursorStack.id, cursorStack.n); cursorStack = Stack{ 0, 0 }; }
+    mcChest = -1; st = ST_PLAY; DisableCursor();
+}
+static void slotClick(Stack& sl, bool right)
+{
+    if (!right) {
+        if (cursorStack.id == 0) { if (sl.id) { cursorStack = sl; sl = Stack{ 0, 0 }; } }
+        else if (sl.id == 0) { sl = cursorStack; cursorStack = Stack{ 0, 0 }; }
+        else if (sl.id == cursorStack.id) { int a = std::min(cursorStack.n, itemMax(sl.id) - sl.n); sl.n += a; cursorStack.n -= a; if (cursorStack.n <= 0) cursorStack = Stack{ 0, 0 }; }
+        else { Stack t2 = sl; sl = cursorStack; cursorStack = t2; }
+    } else {
+        if (cursorStack.id == 0 && sl.id) { int take = (sl.n + 1) / 2; cursorStack = Stack{ sl.id, take }; sl.n -= take; if (sl.n <= 0) sl = Stack{ 0, 0 }; }
+        else if (cursorStack.id) {
+            if (sl.id == 0) { sl = Stack{ cursorStack.id, 1 }; cursorStack.n--; }
+            else if (sl.id == cursorStack.id && sl.n < itemMax(sl.id)) { sl.n++; cursorStack.n--; }
+            if (cursorStack.n <= 0) cursorStack = Stack{ 0, 0 };
+        }
+    }
+}
+static void mcUiUpdate(int sw, int sh, float fs)
+{
+    if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_I) || IsKeyPressed(KEY_E) || IsKeyPressed(KEY_C)) { mcUiClose(); return; }
+    UiL L = uiL(sw, sh, fs); Vector2 m = GetMousePosition();
+    int maxRows = 14; int total = (int)RECIPES.size();
+    float wh = GetMouseWheelMove(); if (wh != 0 && m.x > L.rx) { recScroll -= (int)wh; recScroll = std::max(0, std::min(std::max(0, total - maxRows), recScroll)); }
+    bool lc = IsMouseButtonPressed(MOUSE_BUTTON_LEFT), rc = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    if (!lc && !rc) return;
+    Stack* sl = uiSlotAt(L, m.x, m.y);
+    if (sl) { slotClick(*sl, rc); PlaySound(sBlip); return; }
+    if (lc && m.x > L.rx && m.x < L.rx + L.rw && m.y > L.ry && m.y < L.ry + maxRows * L.rh) {
+        int idx = recScroll + (int)((m.y - L.ry) / L.rh);
+        if (idx >= 0 && idx < total) { bool nt = nearBlock(B_TABLE, 4), nf = nearBlock(B_FURNACE, 4); if (canCraft(RECIPES[idx], nt, nf)) doCraft(RECIPES[idx]); else { PlaySound(sEmpty); } }
+    }
+}
+static std::string firstGlyph(const std::string& n) { if (n.empty()) return ""; unsigned char c = (unsigned char)n[0]; int len = (c & 0x80) == 0 ? 1 : ((c & 0xE0) == 0xC0 ? 2 : 3); return n.substr(0, len); }
+static void drawStack(const Rectangle& r, const Stack& s, float fs)
+{
+    if (!s.id) return;
+    Color c = itemColor(s.id);
+    DrawRectangle((int)(r.x + r.width * 0.17f), (int)(r.y + r.height * 0.17f), (int)(r.width * 0.66f), (int)(r.height * 0.66f), c);
+    DrawRectangleLines((int)(r.x + r.width * 0.17f), (int)(r.y + r.height * 0.17f), (int)(r.width * 0.66f), (int)(r.height * 0.66f), Col(0, 0, 0, 160));
+    int lum = (c.r + c.g + c.b) / 3; T(firstGlyph(itemName(s.id)), r.x + r.width * 0.36f, r.y + r.height * 0.24f, fs * 0.8f, lum > 120 ? Col(20, 20, 20) : Col(245, 245, 245), false);
+    if (s.n > 1) T(std::to_string(s.n), r.x + r.width * 0.50f, r.y + r.height * 0.58f, fs * 0.7f, WHITE);
+}
+static void mcUiDraw(int sw, int sh, float fs)
+{
+    UiL L = uiL(sw, sh, fs); Vector2 m = GetMousePosition();
+    DrawRectangle(0, 0, sw, sh, Col(0, 0, 0, 190));
+    TC(mcUiMode == 1 ? "СУНДУК" : "ИНВЕНТАРЬ И КРАФТ", sw * 0.27f, sh * 0.04f, fs * 1.4f, Col(225, 220, 195));
+    if (mcUiMode == 1 && mcChest >= 0 && mcChest < (int)chests.size()) for (int j = 0; j < 27; j++) { Rectangle r = uiChestRect(L, j); DrawRectangleRec(r, Col(60, 50, 35, 220)); DrawRectangleLinesEx(r, 1, Col(20, 15, 10, 255)); drawStack(r, chests[mcChest].s[j], fs); }
+    for (int i = 0; i < 36; i++) { Rectangle r = uiInvRect(L, i); DrawRectangleRec(r, i < 9 ? Col(50, 55, 70, 230) : Col(45, 45, 52, 220)); DrawRectangleLinesEx(r, 1, i == sel ? Col(255, 230, 120, 255) : Col(15, 15, 20, 255)); drawStack(r, inv[i], fs); }
+    T("Панель быстрого доступа", L.ix, L.iy + 3 * (L.ss + L.gap) + 10 + L.ss + 4, fs * 0.65f, Col(140, 140, 130));
+    bool nt = nearBlock(B_TABLE, 4), nf = nearBlock(B_FURNACE, 4);
+    T(std::string("Верстак рядом: ") + (nt ? "да" : "нет") + "     Печь рядом: " + (nf ? "да" : "нет") + "     (колесо мыши — прокрутка рецептов)", L.rx, L.ry - fs * 1.4f, fs * 0.7f, Col(190, 200, 180));
+    int maxRows = 14;
+    for (int row = 0; row < maxRows; row++) {
+        int idx = recScroll + row; if (idx >= (int)RECIPES.size()) break;
+        const Recipe& r = RECIPES[idx]; bool ok = canCraft(r, nt, nf);
+        float y = L.ry + row * L.rh;
+        DrawRectangle((int)L.rx, (int)y, (int)L.rw, (int)(L.rh - 2), ok ? Col(40, 80, 45, 220) : Col(35, 35, 40, 200));
+        std::string need; for (auto& in : r.in) need += itemName(in.first) + " x" + std::to_string(in.second) + "  ";
+        std::string stn = r.st == 1 ? " [верстак]" : (r.st == 2 ? " [печь]" : "");
+        T(r.name + stn, L.rx + 6, y + 1, fs * 0.72f, ok ? Col(170, 255, 170) : Col(170, 170, 165), false);
+        T(need, L.rx + 6, y + L.rh * 0.5f, fs * 0.52f, Col(140, 140, 135), false);
+    }
+    Stack* hov = uiSlotAt(L, m.x, m.y);
+    if (hov && hov->id) T(itemName(hov->id), m.x + 14, m.y + 14, fs * 0.85f, Col(255, 245, 190));
+    if (cursorStack.id) { Rectangle r = { m.x - L.ss / 2, m.y - L.ss / 2, L.ss, L.ss }; drawStack(r, cursorStack, fs); }
+    TC("ЛКМ — взять/положить, ПКМ — половина/по одному, клик по рецепту — создать. I / Esc — закрыть", sw / 2.0f, sh * 0.93f, fs * 0.8f, Col(140, 140, 130));
+}
+static void mcDrawHUD(int sw, int sh, float fs)
+{
+    float ss = fs * 1.9f, w = 9 * (ss + 4), x0 = (sw - w) / 2, y0 = sh - ss - fs * 3.6f;
+    for (int i = 0; i < 9; i++) {
+        Rectangle r = { x0 + i * (ss + 4), y0, ss, ss };
+        DrawRectangleRec(r, Col(20, 22, 30, 190)); DrawRectangleLinesEx(r, i == sel ? 3.0f : 1.0f, i == sel ? Col(255, 230, 120) : Col(90, 90, 100));
+        drawStack(r, inv[i], fs);
+    }
+    if (inv[sel].id) TC(itemName(inv[sel].id), sw / 2.0f, y0 - fs * 1.2f, fs * 0.85f, Col(240, 235, 200));
+    float hw = fs * 8;
+    DrawRectangle((int)(sw - 16 - hw), (int)(12 + fs * 2.6f), (int)hw, (int)(fs * 0.7f), Col(40, 30, 10, 200));
+    DrawRectangle((int)(sw - 16 - hw), (int)(12 + fs * 2.6f), (int)(hw * mcFood / 100.0f), (int)(fs * 0.7f), Col(220, 150, 40, 230));
+    T("Сытость", sw - 16 - hw, 12 + fs * 3.35f, fs * 0.65f, Col(200, 180, 140));
+    int hh = (int)(mcT * 24 * 60 + 6 * 60) % (24 * 60);
+    T(TextFormat("%s  %02d:%02d", mcDaylight() < 0.3f ? "Ночь" : "День", hh / 60, hh % 60), sw - 16 - fs * 6.5f, 12 + fs * 4.1f, fs * 0.8f, mcDaylight() < 0.3f ? Col(150, 170, 255) : Col(255, 235, 150));
+    if (mineT > 0.02f && tgtHit) { float need = mineTime(mcGet(tgtX, tgtY, tgtZ), inv[sel].id); float k = Clamp(mineT / need, 0, 1); DrawRectangle((int)(sw / 2 - fs * 2), (int)(sh / 2 + fs * 1.4f), (int)(fs * 4 * k), (int)(fs * 0.4f), Col(240, 230, 120, 230)); }
+    T("I — инвентарь/крафт   ЛКМ — ломать/бить   ПКМ — ставить/использовать   Space — прыжок   G — огнестрел", 16, sh - fs * 2.6f, fs * 0.6f, Col(125, 125, 115));
+}
+
 static void computePrompt()
 {
     promptAct = 0; promptIdx = -1; promptTxt.clear();
@@ -2128,7 +2843,7 @@ static void computePrompt()
         else if (Vector2Distance(p, Vector2{ 303, -2.8f }) < 2.0f) { promptAct = 20; promptTxt = "[E] Шагнуть в светящуюся дверь"; }
         break;
     case L_FOREST:
-        if (Vector2Distance(p, Vector2{ 330, 0 }) < 2.4f) { promptAct = 21; promptTxt = "[E] Вернуться в подвал"; }
+        if (Vector2Distance(p, Vector2{ 330, 0 }) < 2.4f) { promptAct = 21; promptTxt = "[E] Вернуться в мир кубов"; }
         else if (Vector2Distance(p, Vector2{ 428, 0 }) < 2.8f) { promptAct = 22; promptTxt = "[E] Войти в портал"; }
         break;
     case L_MAZE:
@@ -2138,6 +2853,10 @@ static void computePrompt()
     case L_CASTLE:
         if (Vector2Distance(p, Vector2{ 490, 9.8f }) < 1.8f) { promptAct = 25; promptTxt = "[E] Выйти к лабиринту"; }
         else if (Vector2Distance(p, Vector2{ 490, -9.8f }) < 2.0f) { promptAct = 26; promptTxt = "[E] Шагнуть в красную дверь"; }
+        break;
+    case L_MC:
+        if (Vector2Distance(p, Vector2{ CX0 - 6.0f, CZ0 - 6.0f }) < 2.6f) { promptAct = 15; promptTxt = "[E] Вернуться через дверь в магазин"; }
+        else if (Vector2Distance(p, Vector2{ CX0 + 8.5f, CZ0 + 8.0f }) < 3.6f) { promptAct = 40; promptTxt = hasKey ? "[E] Древний портал — войти" : "[E] Древний портал (нужно 5 алмазов)"; }
         break;
     case L_REALM:
         if (Vector2Distance(p, Vector2{ RX0 + 1.5f, 0 }) < 2.6f) { promptAct = 31; promptTxt = realmIdx == 0 ? "[E] Вернуться в город" : "[E] Вернуться в предыдущий мир"; }
@@ -2182,6 +2901,7 @@ int main()
     SetTextureFilter(rt.texture, TEXTURE_FILTER_POINT);
     worldSh = LoadShader("assets/shaders/world.vs", "assets/shaders/world.fs");
     postSh = LoadShader(NULL, "assets/shaders/post.fs");
+    mcMat = LoadMaterialDefault(); mcMat.shader = worldSh;
     lViewPos = GetShaderLocation(worldSh, "viewPos"); lLpos = GetShaderLocation(worldSh, "lpos"); lLcol = GetShaderLocation(worldSh, "lcol");
     lTime = GetShaderLocation(worldSh, "time"); lLightning = GetShaderLocation(worldSh, "lightning"); lRes = GetShaderLocation(worldSh, "res");
     lAmb = GetShaderLocation(worldSh, "ambient"); lFogK = GetShaderLocation(worldSh, "fogK"); lFogCol = GetShaderLocation(worldSh, "fogCol");
@@ -2240,6 +2960,8 @@ int main()
                 if (introIdx >= 5) { resetGame(); st = ST_PLAY; DisableCursor(); }
             }
             if (IsKeyPressed(KEY_ESCAPE)) { resetGame(); st = ST_PLAY; DisableCursor(); }
+        } else if (st == ST_MCUI) {
+            mcUiUpdate(sw, sh, fs);
         } else if (st == ST_SETTINGS) {
             if (IsKeyPressed(KEY_DOWN)) setRow = (setRow + 1) % 5;
             if (IsKeyPressed(KEY_UP)) setRow = (setRow + 4) % 5;
@@ -2268,7 +2990,10 @@ int main()
                 else { notify("Вы засыпаете от усталости…"); startNight(); }
             }
             if (st == ST_PLAY && !nightWarned && gameMin >= 21 * 60 + 30 && loc != L_FLAT) { nightWarned = true; notify("Скоро полная темнота! Возвращайтесь в квартиру!", 6.0f); }
-            if (hp <= 0 && st == ST_PLAY) gameOver("ВЫ ПОГИБЛИ", "Мутанты растерзали вас на улице.");
+            if (hp <= 0 && st == ST_PLAY) {
+                if (loc == L_MC) { hp = 100; mcFood = 100; mcVy = 0; mobs.clear(); teleport(L_MC, CX0 + 0.5f, CZ0 - 2.5f, 3.14159f); pos.y = SPAWN_Y + 1 + 1.62f; notify("Вы погибли… и возродились у спавна. Вещи при вас.", 5.0f); }
+                else gameOver("ВЫ ПОГИБЛИ", "Мутанты растерзали вас на улице.");
+            }
             if (IsKeyPressed(KEY_ESCAPE)) { st = ST_PAUSE; EnableCursor(); }
 
             // look
@@ -2287,27 +3012,32 @@ int main()
             if (!sprinting) stam = fminf(100.0f, stam + dt * 18.0f);
             if (stam > 30.0f) stamLock = false;
             dashCd = fmaxf(0, dashCd - dt);
-            if (!camUp && IsKeyPressed(KEY_SPACE) && dashCd <= 0 && stam >= 25.0f) { dashT = 0.18f; dashCd = 0.9f; stam -= 25.0f; dashDir = wantMove ? dir : fw; SetSoundPitch(sStep, 0.5f); PlaySound(sStep); }
+            if (!camUp && loc != L_MC && IsKeyPressed(KEY_SPACE) && dashCd <= 0 && stam >= 25.0f) { dashT = 0.18f; dashCd = 0.9f; stam -= 25.0f; dashDir = wantMove ? dir : fw; SetSoundPitch(sStep, 0.5f); PlaySound(sStep); }
             vel = Vector3Lerp(vel, wantMove ? Vector3Scale(dir, top) : Vector3{ 0, 0, 0 }, Clamp(dt * (wantMove ? 13.0f : 15.0f), 0.0f, 1.0f));
             Vector3 mv = vel;
             if (dashT > 0) { mv = Vector3Scale(dashDir, 15.0f); dashT -= dt; }
             float spd = Vector3Length(mv);
             bool moving = spd > 0.3f;
-            if (moving) {
+            if (loc == L_MC) {
+                mcStepPlayer(mv, dt, IsKeyDown(KEY_SPACE));
+                if (moving && mcGround) { bob += dt * spd * 2.4f; stepAcc += dt * spd; if (stepAcc > 2.6f) { stepAcc = 0; SetSoundPitch(sStep, 0.8f + frand() * 0.4f); PlaySound(sStep); } }
+            }
+            if (moving && loc != L_MC) {
                 float nx = pos.x + mv.x * dt, nz2 = pos.z + mv.z * dt;
                 if (walkable(nx, pos.z)) pos.x = nx; else vel.x = 0;
                 if (walkable(pos.x, nz2)) pos.z = nz2; else vel.z = 0;
                 bob += dt * spd * 2.4f; stepAcc += dt * spd;
                 if (stepAcc > 2.6f) { stepAcc = 0; SetSoundPitch(sStep, 0.8f + frand() * 0.4f); PlaySound(sStep); }
             }
-            { float ty = 1.6f + (moving ? sinf(bob) * 0.03f : 0.0f) + (loc == L_FARM ? hillH(pos.x, pos.z) : 0.0f); pos.y = (loc == L_FARM) ? Lerp(pos.y, ty, dt * 10.0f) : ty; }
+            if (loc != L_MC) { float ty = 1.6f + (moving ? sinf(bob) * 0.03f : 0.0f) + (loc == L_FARM ? hillH(pos.x, pos.z) : 0.0f); pos.y = (loc == L_FARM) ? Lerp(pos.y, ty, dt * 10.0f) : ty; }
 
             // camera device
             if (IsKeyPressed(KEY_F)) { camUp = !camUp; if (camUp) gunUp = false; PlaySound(sBlip); }
             if (IsKeyPressed(KEY_G)) { gunUp = !gunUp; if (gunUp) camUp = false; PlaySound(sPump); }
             fireCd = fmaxf(0, fireCd - dt); hitMark = fmaxf(0, hitMark - dt);
-            for (int i = 0; i < 7; i++) if (IsKeyPressed(KEY_ONE + i) && hasW[i] && !camUp) { curW = i; reloadT = 0; gunUp = true; PlaySound(sPump); }
-            { float wh = GetMouseWheelMove(); if (wh != 0 && !camUp) { int k = curW; for (int tries = 0; tries < 7; tries++) { k = (k + (wh > 0 ? 1 : 6)) % 7; if (hasW[k]) { curW = k; reloadT = 0; gunUp = true; PlaySound(sPump); break; } } } }
+            for (int i = 0; i < 7; i++) if (IsKeyPressed(KEY_ONE + i) && hasW[i] && !camUp && loc != L_MC) { curW = i; reloadT = 0; gunUp = true; PlaySound(sPump); }
+            { float wh = GetMouseWheelMove(); if (wh != 0 && !camUp && loc != L_MC) { int k = curW; for (int tries = 0; tries < 7; tries++) { k = (k + (wh > 0 ? 1 : 6)) % 7; if (hasW[k]) { curW = k; reloadT = 0; gunUp = true; PlaySound(sPump); break; } } } }
+            if (loc == L_MC && gunUp && IsKeyPressed(KEY_Q)) { for (int tries = 0; tries < 7; tries++) { int k = (curW + 1 + tries) % 7; if (hasW[k]) { curW = k; reloadT = 0; PlaySound(sPump); break; } } }
             if (gunUp && !camUp) {
                 const Weapon& cw = WEAPONS[curW];
                 if (reloadT > 0) { reloadT -= dt; if (reloadT <= 0) { int need = cw.mag - magW[curW], tk = std::min(need, ammoRes[cw.ammoType]); magW[curW] += tk; ammoRes[cw.ammoType] -= tk; } }
@@ -2322,6 +3052,7 @@ int main()
             if (loc == L_FARM) updateFarm(dt);
             if (loc == L_REALM) updateRealm(dt);
             updatePicks(); checkQuests();
+            if (loc == L_MC) mcUpdateWorld(dt, sprinting);
             if (loc == L_FOREST || loc == L_MAZE || loc == L_CITY) updateNpcs(dt);
             if (loc == L_CITY) {
                 cityT += dt;
@@ -2443,8 +3174,8 @@ int main()
                     else if (loc == L_CITY) { static const char* CL[6] = { "Какой чудесный день!", "Странно, сирену проверяют, что ли…", "Говорят, на западе что-то учения.", "Вы не отсюда? Одеты как-то странно.", "Не люблю, когда так тихо в небе.", "Закажу пиццу и посплю." }; notify(std::string("Горожанин: «") + CL[n.lineIdx % 6] + "»", 4.0f); }
                     else notify(std::string("Прохожий: «") + CIV_LINES[n.lineIdx] + "»", 5.0f);
                     break; }
-                case 14: PlaySound(sWhisper); if (!farmInit) initFarm(); teleport(L_FARM, 232.0f, 34.0f, 0.0f); gunUp = false; notify("Другой мир. Синее небо, трава, на холме — одинокий дом. Здесь нужен фермер: загони овец в загон и собери урожай.", 8.0f); break;
-                case 15: PlaySound(sWhisper); teleport(L_SHOP, 125.4f, -3.4f, -1.5708f); break;
+                case 14: PlaySound(sWhisper); mcEnter(); notify("Мир кубов. Ломайте блоки (ЛКМ), стройте (ПКМ), I — инвентарь и крафт. Ночью выходят зомби — постройте дом и факелы!", 9.0f); break;
+                case 15: PlaySound(sWhisper); if (mcReady) mcSave(); teleport(L_SHOP, 125.4f, -3.4f, -1.5708f); break;
                 case 16: teleport(L_HOUSE, 284.0f, 2.0f, 0.0f); break;
                 case 17: teleport(L_FARM, 246.0f, 4.8f, 3.14159f); pos.y = 4.1f; break;
                 case 18:
@@ -2453,7 +3184,7 @@ int main()
                     break;
                 case 19: teleport(L_HOUSE, 284.0f, -1.9f, 3.14159f); break;
                 case 20: PlaySound(sWhisper); spawnForest(); teleport(L_FOREST, 332.0f, 0.0f, 1.5708f); gunUp = true; notify("Светлый лес. Здесь бродят ОГРОМНЫЕ монстры. Найдите портал на востоке. G — ружьё.", 8.0f); break;
-                case 21: npcs.clear(); teleport(L_BASE, 303.0f, -1.9f, 3.14159f); break;
+                case 21: npcs.clear(); mcEnter(); teleport(L_MC, CX0 + 8.5f, CZ0 + 5.5f, 3.14159f); pos.y = SPAWN_Y + 1 + 1.62f; break;
                 case 22: PlaySound(sWhisper); spawnMaze(); teleport(L_MAZE, 423.5f, 0.0f, 1.5708f); notify("Лабиринт из кустов. Выход — к замку на востоке.", 7.0f); break;
                 case 23: spawnForest(); teleport(L_FOREST, 426.0f, 0.0f, -1.5708f); break;
                 case 24: npcs.clear(); teleport(L_CASTLE, 490.0f, 8.0f, 0.0f); notify("Замок. В конце зала — красная дверь.", 5.0f); break;
@@ -2467,6 +3198,13 @@ int main()
                     else notify("Ещё не созрело.", 2.0f);
                     break; }
                 case 29: { Sheep& sh = sheep[promptIdx]; sh.follow = !sh.follow; PlaySound(sBleat); break; }
+                case 40:
+                    if (hasKey || countItem(I_DIAMOND) >= 5) {
+                        if (!hasKey) { takeItem(I_DIAMOND, 5); hasKey = true; }
+                        mcSave(); PlaySound(sWhisper); spawnForest(); teleport(L_FOREST, 332.0f, 0.0f, 1.5708f); gunUp = true;
+                        notify("Портал открылся. Светлый лес. Здесь бродят ОГРОМНЫЕ монстры. Найдите портал на востоке. G — ружьё.", 8.0f);
+                    } else notify("Портал требует 5 алмазов. Ищите их глубоко под землёй — понадобится железная кирка.", 6.0f);
+                    break;
                 case 30: PlaySound(sWhisper); realmIdx = 0; realmMax = std::max(realmMax, 0); generateRealm(); teleport(L_REALM, RX0 + 3.0f, 0.0f, 1.5708f); spawnRealm(); gunUp = true; notify("Красная дверь открылась. Дорога уходит в бесконечность. Идите вперёд — к следующей двери. Берегитесь орд!", 8.0f); break;
                 case 31:
                     if (realmIdx == 0) { npcs.clear(); spawnCity(); teleport(L_CITY, 60.0f, -1.5f, 0.0f); }
@@ -2551,7 +3289,7 @@ int main()
 
         BeginTextureMode(rt);
         ClearBackground(skyCol);
-        bool world3d = (st == ST_PLAY || st == ST_PAUSE || st == ST_PC || st == ST_MENU || st == ST_SHOP || st == ST_SETTINGS);
+        bool world3d = (st == ST_PLAY || st == ST_PAUSE || st == ST_PC || st == ST_MENU || st == ST_SHOP || st == ST_SETTINGS || st == ST_MCUI);
         if (st == ST_MENU) { cam.position = Vector3{ 0.5f, 1.5f, 2.6f }; cam.target = Vector3{ 3.0f, 1.2f, -3.0f }; cam.position = Vector3{ 1.6f, 1.5f, -1.4f }; cam.target = Vector3{ 4.0f, 1.0f, -3.6f }; cam.fovy = 70; vp = cam.position; SetShaderValue(worldSh, lViewPos, &vp, SHADER_UNIFORM_VEC3); }
         if (world3d) {
             BeginMode3D(cam);
@@ -2607,6 +3345,8 @@ int main()
             float h = TW(INTRO[introIdx], 0, 0, w, fs * 1.5f, WHITE, false);
             TW(INTRO[introIdx], sw / 2 - w / 2, sh / 2 - h / 2, w, fs * 1.5f, Col(220, 215, 200));
             TC("ENTER — далее", sw / 2.0f, sh * 0.9f, fs * 0.9f, Col(120, 120, 110));
+        } else if (st == ST_MCUI) {
+            mcUiDraw(sw, sh, fs);
         } else if (st == ST_SETTINGS) {
             DrawRectangle(0, 0, sw, sh, Col(0, 0, 0, 215));
             TC("НАСТРОЙКИ", sw / 2.0f, sh * 0.14f, fs * 2.2f, Col(220, 215, 190));
@@ -2703,6 +3443,7 @@ int main()
         EndDrawing();
     }
 
+    if (mcReady) mcSave();
     CloseAudioDevice();
     CloseWindow();
     return 0;
