@@ -1,3 +1,59 @@
+Я добавил в свою игру полноценный онлайн-режим
+
+![Image description](12.jpg)
+
+![Image description](13.jpg)
+
+Скачать
+https://mega.nz/file/O2pQkCxR#rRPIBWAJvx3ThdGbkz0ETJUOMAk5tnoOwsmn8Q1VG9M
+
+Всем привет! Я добавил в свою игру полноценный онлайн-режим — теперь можно играть вместе с друзьями! 🎮🔥Что вас ждёт в игре:
+
+🌍 Огромный открытый мир и разные измерения (включая мир в стиле Minecraft), куда можно попасть через порталы.
+📜 Множество интересных квестов для совместного прохождения.
+🔫 PvP-перестрелки — можно устроить зарубу и постреляться друг с другом.
+Как зайти и поиграть вместе (инструкция):
+
+Скачайте и установите бесплатную программу Radmin VPN. https://www.radmin-vpn.com/
+Откройте её, нажмите «Сеть» → «Присоединиться к сети» и введите данные: Имя сети: MirGamePSX Пароль:12345678
+Запустите игру, в главном меню выберите «Онлайн» → «Присоединиться к игре».
+Введите мой адрес: 26.248.161.138:7777 и подключайтесь!
+Залетайте, будем исследовать миры, проходить квесты и тестировать игру вместе! 🚀
+
+ВАЖНО
+
+Скачайте и установите бесплатную программу Radmin VPN. https://www.radmin-vpn.com/
+Откройте RadminVPN, нажмите «Сеть» → «Присоединиться к сети» и введите данные: Имя сети: MirGamePSX Пароль:12345678
+
+Запустите игру, в главном меню выберите «Онлайн» → «Присоединиться к игре».
+
+Введите мой адрес: 26.248.161.138:7777 и подключайтесь!
+
+
+I've added a full-fledged online mode to my game
+Download
+https://mega.nz/file/O2pQkCxR#rRPIBWAJvx3ThdGbkz0ETJUOMAk5tnoOwsmn8Q1VG9M
+Hey everyone! I've added a full-fledged online mode to my game — now you can play together with friends! 🎮🔥 What's waiting for you in the game:
+🌍 A huge open world and different dimensions (including a Minecraft-style world) that you can enter through portals.
+📜 Lots of interesting quests for co-op playthroughs.
+🔫 PvP shootouts — you can jump into a brawl and shoot it out with each other.
+How to join and play together (instructions):
+1. Download and install the free program Radmin VPN: https://www.radmin-vpn.com/
+2. Open it, click "Network" → "Join Network" and enter the details:
+Network name: MirGamePSX
+Password: 12345678
+3. Launch the game, in the main menu select "Online" → "Join Game".
+4. Enter my IP address: 26.248.161.138:7777 and connect!
+Jump in, let's explore worlds, complete quests, and test the game together! 🚀
+IMPORTANT
+Download and install the free program Radmin VPN: https://www.radmin-vpn.com/
+Open Radmin VPN, click "Network" → "Join Network" and enter the details:
+Network name: MirGamePSX
+Password: 12345678
+Launch the game, in the main menu select "Online" → "Join Game".
+Enter my IP address: 26.248.161.138:7777 and connect!
+
+
 ![Image description](photo_2026-11-30_12-26-27.jpg)
 
 ![Image description](1.jpg)
