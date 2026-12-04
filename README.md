@@ -23,6 +23,14 @@ https://mega.nz/file/j3oH1D7Y#8-6k-OvCWBJnb10XGCxKTA9oz-s42oz1A4g2v4G91Q0 Downlo
 
 ![Image description](13.webp)
 
+Что сделать
+
+Скачайте Radmin VPN с radmin-vpn.com и переименуйте файл в RadminVPN.exe.
+Положите его в папку installer\vpn\ (для ZeroTier — ZeroTierOne.msi).
+Зайдите в NightWatch_PSX_online_v16\NightWatch_PSX\ и запустите build.bat. Он соберёт игру.
+Проверьте, что в этой папке появились NightWatch_PSX.exe и NightWatch_Server.exe.
+Затем запустите installer\build_installer.bat.
+
 Сделал отдельный сервер в cmd. Запускаешь run_server.bat после build.bat, и в игру заходить не нужно. Windows-сборку здесь проверить не мог. Сервер проверил на Linux с подставным туннелем и двумя тестовыми клиентами, а в реальную сеть и на bore.pub он здесь не выходил.
 
 Мир: окно cmd само создаёт мир «Mir», без вопросов. Он сохраняется в world_Mir.dat. Имя, порт, пароль и лимит игроков меняются в server.cfg.
