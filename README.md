@@ -7,11 +7,18 @@ I've added a full-fledged online mode to my game
 A vast open world and various dimensions (including one with a Minecraft-style aesthetic), accessible via portals.
 Plus, engaging quests designed for cooperative play.
 
+https://www.radmin-vpn.com Нужен 
+
+Radmin VPN. Меню «Сеть» → «Присоединиться к сети», название MirGamePSX, пароль 12345678. Кнопка должна быть ON, статус «В сети».
+Главное меню игры. Выбрать «ОНЛАЙН — играть с друзьями» и нажать ENTER.
+Меню онлайна. Выбрать пункт 1 «Подключиться к серверу» и нажать ENTER.
+Форма подключения. Вписать свой ник и адрес 26.248.161.138:7777, нажать ENTER.
+
+https://mega.nz/file/ym5kxISJ#kX162R99wrlnEoxhSdLJ2hxS6sRi93ZdR8CaoPUvLQ4 Download
+
 ![Image description](12.webp)
 
 ![Image description](13.webp)
-
-https://mega.nz/file/2mABBZgb#TgGxgm_zG3b5N6j4TIzVLJgHvJNwGl39VMbTs_jggbY Download
 
 Сделал отдельный сервер в cmd. Запускаешь run_server.bat после build.bat, и в игру заходить не нужно. Windows-сборку здесь проверить не мог. Сервер проверил на Linux с подставным туннелем и двумя тестовыми клиентами, а в реальную сеть и на bore.pub он здесь не выходил.
 
