@@ -6,6 +6,7 @@
 #include "raymath.h"
 #include "rlgl.h"
 #include "embedded_assets.h"
+#include "serverlist.h"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -531,6 +532,7 @@ static State settingsFrom = ST_MENU;
 // ---- online (multiplayer) ----
 static bool online = false, mcOnlineWorld = false, mcFromNet = false, chatOpen = false;
 static std::string oName = "Игрок", oHost = "127.0.0.1:7777", oAddr, oSrvName = "Мой сервер", oMsg, chatBuf;
+static int listSel = 0;
 static int oMode = 0, oField = 0;                 // oMode: 0 выбор, 1 подключиться, 2 создать сервер
 static bool oHosting = false, oHostWait = false;  // сервер запущен внутри этой игры
 static int menuSel = 0;
@@ -2989,6 +2991,7 @@ static void leaveOnline()
 // Поля формы: режим 1 — [ник, адрес]; режим 2 — [название сервера, ник]
 static int formFields(std::string** f, const char** lab, size_t* lim)
 {
+    if (oMode == 4) { f[0] = &oName; lab[0] = "Ваш ник"; lim[0] = 16; return 1; }
     if (oMode == 1) { f[0] = &oName; f[1] = &oAddr; lab[0] = "Ваш ник"; lab[1] = "Адрес сервера (например bore.pub:12345 или 203.0.113.7:7777)  —  Ctrl+V вставить"; lim[0] = 16; lim[1] = 60; return 2; }
     f[0] = &oSrvName; f[1] = &oName;
     lab[0] = "Название сервера"; lab[1] = "Ваш ник";
@@ -3204,11 +3207,30 @@ int main()
                 else if (hostsrv::listening() && net::status() == net::OFF) { oHosting = true; oHost = "127.0.0.1:7777"; net::connectTo("127.0.0.1", 7777, oName, ""); }
             }
             if (oMode == 0) {
-                if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN)) { menuSel = 1 - menuSel; PlaySound(sBlip); }
+                if (IsKeyPressed(KEY_UP)) { menuSel = (menuSel + 2) % 3; PlaySound(sBlip); }
+                if (IsKeyPressed(KEY_DOWN)) { menuSel = (menuSel + 1) % 3; PlaySound(sBlip); }
                 if (IsKeyPressed(KEY_ONE)) menuSel = 0;
                 if (IsKeyPressed(KEY_TWO)) menuSel = 1;
-                if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ONE) || IsKeyPressed(KEY_TWO)) { oMode = menuSel == 0 ? 1 : 2; oField = 0; oMsg.clear(); while (GetCharPressed() > 0) {} }
+                if (IsKeyPressed(KEY_THREE)) menuSel = 2;
+                if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ONE) || IsKeyPressed(KEY_TWO) || IsKeyPressed(KEY_THREE)) {
+                    oMode = menuSel == 0 ? 3 : (menuSel == 1 ? 1 : 2); oField = 0; oMsg.clear(); while (GetCharPressed() > 0) {}
+                    if (oMode == 3) { listSel = 0; slist::refresh(); }
+                }
                 if (IsKeyPressed(KEY_ESCAPE)) { st = ST_MENU; menuSel = 1; }
+            } else if (oMode == 3) {   // список серверов: выбрал и нажал ENTER
+                const std::vector<slist::Entry>& L = slist::list(); int n = slist::state() == 2 ? (int)L.size() : 0;
+                if (listSel >= n) listSel = n ? n - 1 : 0;
+                { static double listT = 0; double nowT = GetTime();
+                  if (IsKeyPressed(KEY_R) || slist::state() == 1) listT = nowT;
+                  else if (!busy && slist::state() != 0 && nowT - listT > 10.0) { listT = nowT; slist::refresh(); } }   // список обновляется сам
+                if (!busy) {
+                    if (n && IsKeyPressed(KEY_UP)) { listSel = (listSel + n - 1) % n; PlaySound(sBlip); }
+                    if (n && IsKeyPressed(KEY_DOWN)) { listSel = (listSel + 1) % n; PlaySound(sBlip); }
+                    if (IsKeyPressed(KEY_R)) { oMsg.clear(); slist::refresh(); }
+                    if (IsKeyPressed(KEY_N)) { oMode = 4; oField = 0; while (GetCharPressed() > 0) {} }
+                    if (n && IsKeyPressed(KEY_ENTER)) connectTo(L[listSel].addr);
+                }
+                if (IsKeyPressed(KEY_ESCAPE)) { net::disconnect(); oMode = 0; oMsg.clear(); }
             } else {
                 std::string* F[3]; const char* LB[3]; size_t LM[3]; int nf = formFields(F, LB, LM);
                 if (oField >= nf) oField = 0;
@@ -3222,8 +3244,8 @@ int main()
                 if (!busy && IsKeyPressed(KEY_TAB)) oField = (oField + 1) % nf;
                 if (!busy && IsKeyPressed(KEY_DOWN)) oField = (oField + 1) % nf;
                 if (!busy && IsKeyPressed(KEY_UP)) oField = (oField + nf - 1) % nf;
-                if (!busy && IsKeyPressed(KEY_ENTER)) { if (oMode == 1) connectTo(oAddr); else createServer(); }
-                if (IsKeyPressed(KEY_ESCAPE)) { net::disconnect(); if (oHostWait) { hostsrv::stop(); oHostWait = false; } oMode = 0; oMsg.clear(); }
+                if (!busy && IsKeyPressed(KEY_ENTER)) { if (oMode == 1) connectTo(oAddr); else if (oMode == 4) { saveOnlineCfg(); oMode = 3; } else createServer(); }
+                if (IsKeyPressed(KEY_ESCAPE)) { net::disconnect(); if (oHostWait) { hostsrv::stop(); oHostWait = false; } oMode = (oMode == 4) ? 3 : 0; oMsg.clear(); }
             }
             if (net::status() == net::ONLINE) { oMode = 0; oHostWait = false; startOnline(); }
             else if (net::status() == net::FAILED) { oMsg = net::error(); net::disconnect(); if (oHostWait || oHosting) { hostsrv::stop(); oHostWait = oHosting = false; } }
@@ -3635,11 +3657,30 @@ int main()
             TC("ОНЛАЙН-РЕЖИМ", sw / 2.0f, sh * 0.08f, fs * 2.4f, Col(210, 60, 50));
             bool busy = net::status() == net::CONNECTING || oHostWait;
             if (oMode == 0) {
-                const char* OP[2] = { "1.  ПОДКЛЮЧИТЬСЯ К СЕРВЕРУ  (по IP и порту)", "2.  СОЗДАТЬ СВОЙ СЕРВЕР" };
-                for (int i = 0; i < 2; i++) TC(OP[i], sw / 2.0f, sh * 0.34f + i * fs * 3.2f, fs * 1.4f, i == menuSel ? Col(255, 235, 150) : Col(160, 160, 150));
-                TC("↑↓ / 1, 2 — выбор      ENTER — далее      ESC — назад", sw / 2.0f, sh * 0.93f, fs * 0.85f, Col(150, 150, 140));
+                const char* OP[3] = { "1.  НАЙТИ СЕРВЕР  (список, один клик)", "2.  ПОДКЛЮЧИТЬСЯ ПО АДРЕСУ", "3.  СОЗДАТЬ СВОЙ СЕРВЕР" };
+                for (int i = 0; i < 3; i++) TC(OP[i], sw / 2.0f, sh * 0.30f + i * fs * 3.0f, fs * 1.4f, i == menuSel ? Col(255, 235, 150) : Col(160, 160, 150));
+                TC("↑↓ / 1, 2, 3 — выбор      ENTER — далее      ESC — назад", sw / 2.0f, sh * 0.93f, fs * 0.85f, Col(150, 150, 140));
+            } else if (oMode == 3) {
+                TC("СПИСОК СЕРВЕРОВ", sw / 2.0f, sh * 0.16f, fs * 1.3f, Col(220, 215, 190));
+                T(std::string("Ваш ник: ") + (oName.empty() ? "Игрок" : oName), sw * 0.12f, sh * 0.24f, fs * 0.9f, Col(190, 185, 160));
+                int stt = slist::state(); const std::vector<slist::Entry>& L = slist::list();
+                if (busy) TC("Подключение...", sw / 2.0f, sh * 0.5f, fs * 1.2f, Col(230, 220, 140));
+                else if (stt == 1) TC("Ищу серверы...", sw / 2.0f, sh * 0.5f, fs * 1.2f, Col(230, 220, 140));
+                else if (stt == 3) TW(slist::error(), sw * 0.2f, sh * 0.45f, sw * 0.6f, fs * 1.0f, Col(240, 100, 90));
+                else if (L.empty()) TW("Серверов не найдено. Если друг уже запустил сервер, нажмите R через несколько секунд.", sw * 0.2f, sh * 0.45f, sw * 0.6f, fs * 1.0f, Col(190, 185, 170));
+                else for (int i = 0; i < (int)L.size() && i < 10; i++) {
+                    float y = sh * 0.32f + i * fs * 1.7f; bool sel = i == listSel;
+                    if (sel) DrawRectangle((int)(sw * 0.1f), (int)(y - fs * 0.15f), (int)(sw * 0.8f), (int)(fs * 1.5f), Col(45, 40, 25, 255));
+                    Color c = sel ? Col(255, 235, 150) : Col(200, 200, 190);
+                    T(std::string(sel ? "> " : "  ") + L[i].name, sw * 0.12f, y, fs * 1.1f, c);
+                    T(TextFormat("%d/%d игроков", L[i].players, L[i].maxp), sw * 0.50f, y, fs * 1.0f, c);
+                    T(TextFormat("%d мс", L[i].ping), sw * 0.68f, y, fs * 1.0f, c);
+                    if (L[i].vpn) T("нужен Radmin VPN", sw * 0.76f, y, fs * 0.8f, Col(230, 170, 90));
+                }
+                if (!oMsg.empty() && !busy) TW(oMsg, sw * 0.2f, sh * 0.84f, sw * 0.6f, fs * 0.95f, Col(240, 100, 90));
+                TC("↑↓ — выбор      ENTER — играть      R — обновить      N — сменить ник      ESC — назад", sw / 2.0f, sh * 0.93f, fs * 0.8f, Col(150, 150, 140));
             } else {
-                TC(oMode == 1 ? "ПОДКЛЮЧЕНИЕ К СЕРВЕРУ" : "СОЗДАНИЕ СЕРВЕРА", sw / 2.0f, sh * 0.16f, fs * 1.3f, Col(220, 215, 190));
+                TC(oMode == 1 ? "ПОДКЛЮЧЕНИЕ К СЕРВЕРУ" : (oMode == 4 ? "ВАШ НИК" : "СОЗДАНИЕ СЕРВЕРА"), sw / 2.0f, sh * 0.16f, fs * 1.3f, Col(220, 215, 190));
                 std::string* F[3]; const char* LB[3]; size_t LM[3]; int nf = formFields(F, LB, LM);
                 for (int i = 0; i < nf; i++) {
                     float by = sh * 0.26f + i * fs * 3.0f; bool act = (i == oField);

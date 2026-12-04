@@ -26,14 +26,18 @@ g++ --version | findstr /n "g++" | findstr "1:"
 
 echo [1/4] Compiling icon resource...
 windres resources\app.rc -O coff -o resources\app_res.o
-if errorlevel 1 ( echo [ERROR] windres failed & pause & exit /b 1 )
+if errorlevel 1 (
+  echo [WARN] version info resource failed, building with the icon only...
+  windres resources\app_icon_only.rc -O coff -o resources\app_res.o
+  if errorlevel 1 ( echo [ERROR] windres failed & pause & exit /b 1 )
+)
 
 echo [2/4] Compiling game...
-g++ -std=c++17 -O2 -s -Wall -Wno-unused-parameter -DNW_EMBED src\main.cpp src\net.cpp server\server.cpp resources\app_res.o -Ilibs\raylib\include -Llibs\raylib\lib -lraylib -lopengl32 -lgdi32 -lwinmm -lshell32 -lws2_32 -static -mwindows -o NightWatch_PSX.exe
+g++ -std=c++17 -O2 -s -Wall -Wno-unused-parameter -DNW_EMBED src\main.cpp src\net.cpp src\serverlist.cpp server\server.cpp resources\app_res.o -Ilibs\raylib\include -Llibs\raylib\lib -lraylib -lopengl32 -lgdi32 -lwinmm -lshell32 -lws2_32 -static -mwindows -o NightWatch_PSX.exe
 if errorlevel 1 ( echo [ERROR] game compile failed & pause & exit /b 1 )
 
 echo [3/4] Compiling dedicated server...
-g++ -std=c++17 -O2 -s -Wall server\server.cpp -lws2_32 -static -o NightWatch_Server.exe
+g++ -std=c++17 -O2 -s -Wall server\server.cpp src\serverlist.cpp -lws2_32 -static -o NightWatch_Server.exe
 if errorlevel 1 ( echo [ERROR] server compile failed & pause & exit /b 1 )
 
 echo [bore] checking bore.exe ^(free tunnel for online play^)...

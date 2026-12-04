@@ -4,6 +4,7 @@
 // Сервер хранит общий seed мира кубов и все правки блоков в server_world.dat.
 #include "../src/sock.h"
 #include "../src/autonet.h"
+#include "../src/serverlist.h"
 #ifdef NW_EMBED
   #include "../src/hostsrv.h"
 #endif
@@ -99,6 +100,10 @@ static void handle(Client* c, const std::string& line) {
     const char* rest = line.c_str() + strlen(cmd); while (*rest == ' ') rest++;
     std::string k = cmd;
     if (!c->ok) {
+        if (k == "INFO") {   // запрос из списка серверов: имя, игроки, максимум
+            std::string nm = g_srvName.empty() ? "Mir" : g_srvName; for (auto& ch : nm) if (ch == ' ') ch = '_';
+            sendTo(c, "INFO " + nm + " " + std::to_string(onlineCount()) + " " + std::to_string(maxPlayers)); c->dead = true; return;
+        }
         if (k != "HELLO") { c->dead = true; return; }
         char ver[16] = { 0 }, nm[64] = { 0 }, pw[64] = { 0 };
         if (sscanf(rest, "%15s %63s %63s", ver, nm, pw) < 2 || std::string(ver) != "NW1") { sendTo(c, "ERR Несовместимая версия клиента. Обновите игру."); c->dead = true; return; }
@@ -306,7 +311,8 @@ static bool tryBore(int port) {
         && !haveExe("bore")
 #endif
        ) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(NW_EMBED)
+        // Только в отдельном сервере: скрытая загрузка bore.exe. В самой игре этого нет: скрытый PowerShell, качающий exe, выглядит как вирус для антивирусов.
         setInfo("Скачиваю bore.exe (один раз)...");
         runHidden("powershell -NoProfile -ExecutionPolicy Bypass -File get_bore.ps1", true, 90000);
         if (!fileExists("bore.exe")) return false;
@@ -386,10 +392,12 @@ static void dedicatedAccess(int port) {
         if (opened && !grey && !pub.empty()) { setAddr(pub + ":" + P, "прямой IP, порт открыт автоматически"); ok = true; }
     }
     if (!ok && running) {
-        printf("\n[!] Интернет-адрес получить не удалось. %s\n", why.c_str());
-        if (!vpn.empty()) printf("    Через VPN (друзья в вашей Radmin/Hamachi сети): %s\n", vpn.c_str());
-        else if (!lan.empty()) printf("    В одной Wi-Fi/LAN сети: %s\n", lan.c_str());
-        printf("    Сервер при этом работает, порт %d открыт для подключений.\n\n", port); fflush(stdout);
+        printf("\n[!] Интернет-адрес получить не удалось. %s\n", why.c_str()); fflush(stdout);
+        if (!vpn.empty()) setAddr(vpn, "Radmin/Hamachi VPN: друзья должны быть в вашей сети");   // адрес попадёт и в список серверов
+        else {
+            if (!lan.empty()) printf("    В одной Wi-Fi/LAN сети: %s\n", lan.c_str());
+            printf("    Сервер при этом работает, порт %d открыт для подключений.\n\n", port); fflush(stdout);
+        }
     }
     g_accessDone = 1;
 }
@@ -461,6 +469,7 @@ static void accessThread(int port) { setupAccess(port, true); g_accRunning = fal
 static void accessThreadDed(int port) { setupAccess(port, false); g_accRunning = false; }
 
 static volatile int g_cmd = 0;
+static std::string g_pubAddr; static double g_pubT = 0;
 static void cmdThread(int) {
     char l[64];
     while (fgets(l, sizeof l, stdin)) {
@@ -471,6 +480,7 @@ static void cmdThread(int) {
 }
 static int serverMain(int port, bool embedded) {
     embeddedMode0 = embedded; embeddedMode = embedded;
+    g_pubAddr.clear();
     running = true; g_tunnel = 0; g_listening = 0; g_accessDone = 0; g_opened = 0; g_addrReady = 0; g_forceTunnel = 0; g_addr[0] = 0; g_info[0] = 0; g_err[0] = 0; g_alt[0] = 0;
     if (port <= 0 || port > 65535) port = 7777;
     if (maxPlayers < 1) maxPlayers = 1;
@@ -544,6 +554,8 @@ static int serverMain(int port, bool embedded) {
                 delete c;
             } else i++;
         }
+        if (g_addrReady && g_pubAddr != g_addr) { g_pubAddr = g_addr; slist::publish(g_pubAddr); g_pubT = t; }   // адрес появился или сменился
+        else if (!g_pubAddr.empty() && t - g_pubT > 1200.0) { slist::publish(g_pubAddr); g_pubT = t; }   // раз в 20 минут: каталог хранит сообщения ограниченное время
         if (g_cmd) {
             int cm = g_cmd; g_cmd = 0;
             if (cm == 1) { std::string l; for (auto* o : clients) if (o->ok) l += (l.empty() ? "" : ", ") + o->name; printf("  Онлайн (%d): %s\n", onlineCount(), l.empty() ? "никого" : l.c_str()); fflush(stdout); }
@@ -553,6 +565,7 @@ static int serverMain(int port, bool embedded) {
         if (dirty && t - lastSave > 15.0) { saveWorld(); lastSave = t; }
     }
     printf("\nСохраняю мир и выключаюсь...\n"); saveWorld();
+    if (!g_pubAddr.empty()) { slist::unpublish(g_pubAddr); g_pubAddr.clear(); }
     for (auto* c : clients) { sock_close(c->s); delete c; }
     clients.clear();
     sock_close(ls); g_listening = 0;

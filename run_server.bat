@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
 title NightWatch PSX server - Mir
 if not exist NightWatch_Server.exe (
