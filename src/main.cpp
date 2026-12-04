@@ -5,6 +5,7 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "embedded_assets.h"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -3098,7 +3099,8 @@ int main()
         cp.push_back(0x401); cp.push_back(0x451);
         int extra[] = { 0x2026, 0x2014, 0x2013, 0xAB, 0xBB, 0x2116, 0x2265, 0xB7, 0x2190, 0x2191, 0x2192, 0x2193 };
         for (int c : extra) cp.push_back(c);
-        font = LoadFontEx("assets/font.ttf", 40, cp.data(), (int)cp.size());
+        font = FileExists("assets/font.ttf") ? LoadFontEx("assets/font.ttf", 40, cp.data(), (int)cp.size())
+                                              : LoadFontFromMemory(".ttf", EMB_FONT, (int)EMB_FONT_LEN, 40, cp.data(), (int)cp.size());
         if (font.texture.id == 0) font = GetFontDefault();
         SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
     }
@@ -3106,8 +3108,13 @@ int main()
     rlSetClipPlanes(0.08, 420.0);
     rt = LoadRenderTexture(RW, RH);
     SetTextureFilter(rt.texture, TEXTURE_FILTER_POINT);
-    worldSh = LoadShader("assets/shaders/world.vs", "assets/shaders/world.fs");
-    postSh = LoadShader(NULL, "assets/shaders/post.fs");
+    if (FileExists("assets/shaders/world.fs")) {
+        worldSh = LoadShader("assets/shaders/world.vs", "assets/shaders/world.fs");
+        postSh = LoadShader(NULL, "assets/shaders/post.fs");
+    } else {   // exe запущен без папки assets: берём встроенные шейдеры
+        worldSh = LoadShaderFromMemory(EMB_WORLD_VS, EMB_WORLD_FS);
+        postSh = LoadShaderFromMemory(NULL, EMB_POST_FS);
+    }
     mcMat = LoadMaterialDefault(); mcMat.shader = worldSh;
     lViewPos = GetShaderLocation(worldSh, "viewPos"); lLpos = GetShaderLocation(worldSh, "lpos"); lLcol = GetShaderLocation(worldSh, "lcol");
     lTime = GetShaderLocation(worldSh, "time"); lLightning = GetShaderLocation(worldSh, "lightning"); lRes = GetShaderLocation(worldSh, "res");

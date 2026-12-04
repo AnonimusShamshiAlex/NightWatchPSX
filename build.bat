@@ -48,7 +48,7 @@ if exist bore.exe (
 )
 
 echo [4/4] Done!
-echo     NightWatch_PSX.exe     - the game (keep it next to the "assets" folder)
+echo     NightWatch_PSX.exe     - the game (one file, assets are embedded)
 echo     NightWatch_Server.exe  - online server (start it with run_server.bat)
 echo.
 set /p RUN=Run the game now? (y/n): 
