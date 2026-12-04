@@ -3,6 +3,7 @@ I've added a full-fledged online mode to my game
 
 Огромный открытый мир и разные измерения (включая мир в стиле Minecraft), куда можно попасть через порталы.
 Множество интересных квестов для совместного прохождения
+
 A vast open world and various dimensions (including one with a Minecraft-style aesthetic), accessible via portals.
 Plus, engaging quests designed for cooperative play.
 
@@ -19,9 +20,6 @@ https://mega.nz/file/2mABBZgb#TgGxgm_zG3b5N6j4TIzVLJgHvJNwGl39VMbTs_jggbY Downlo
 Тот же адрес при перезапуске: порт туннеля запоминается в tunnel_port.txt, и при следующем запуске сервер просит у bore.pub тот же порт. Если кто-то уже занял его, адрес будет другим, это зависит от bore.pub.
 Логи: чистые строки вида [12:03:11] + Vasya зашёл (онлайн: 2), - Vasya вышел и чат. IP-адреса в логе не пишутся. Команды: who показывает, кто онлайн, stop сохраняет мир и выключает сервер.
 
-
-Скачать
-https://mega.nz/file/O2pQkCxR#rRPIBWAJvx3ThdGbkz0ETJUOMAk5tnoOwsmn8Q1VG9M
 
 Всем привет! Я добавил в свою игру полноценный онлайн-режим — теперь можно играть вместе с друзьями! 🎮🔥Что вас ждёт в игре:
 
