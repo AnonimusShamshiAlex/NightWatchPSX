@@ -19,6 +19,18 @@ Radmin VPN. Меню «Сеть» → «Присоединиться к сети
 
 https://mega.nz/file/j3oH1D7Y#8-6k-OvCWBJnb10XGCxKTA9oz-s42oz1A4g2v4G91Q0 Download Игру
 
+![Image description](guide.png)
+
+![Image description](step1.png)
+
+![Image description](step2.png)
+
+![Image description](step3.png)
+
+![Image description](step4.png)
+
+# Screenshot
+
 ![Image description](12.webp)
 
 ![Image description](13.webp)
