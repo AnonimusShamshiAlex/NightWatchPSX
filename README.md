@@ -17,7 +17,7 @@ Radmin VPN. Меню «Сеть» → «Присоединиться к сети
 
 Форма подключения. Вписать свой ник и адрес 26.248.161.138:7777, нажать ENTER.
 
-https://mega.nz/file/ym5kxISJ#kX162R99wrlnEoxhSdLJ2hxS6sRi93ZdR8CaoPUvLQ4 Download Игру
+https://mega.nz/file/j3oH1D7Y#8-6k-OvCWBJnb10XGCxKTA9oz-s42oz1A4g2v4G91Q0 Download Игру
 
 ![Image description](12.webp)
 
