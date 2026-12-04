@@ -10,8 +10,11 @@ Plus, engaging quests designed for cooperative play.
 https://www.radmin-vpn.com Нужен 
 
 Radmin VPN. Меню «Сеть» → «Присоединиться к сети», название MirGamePSX, пароль 12345678. Кнопка должна быть ON, статус «В сети».
+
 Главное меню игры. Выбрать «ОНЛАЙН — играть с друзьями» и нажать ENTER.
+
 Меню онлайна. Выбрать пункт 1 «Подключиться к серверу» и нажать ENTER.
+
 Форма подключения. Вписать свой ник и адрес 26.248.161.138:7777, нажать ENTER.
 
 https://mega.nz/file/ym5kxISJ#kX162R99wrlnEoxhSdLJ2hxS6sRi93ZdR8CaoPUvLQ4 Download
