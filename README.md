@@ -1,9 +1,24 @@
 Я добавил в свою игру полноценный онлайн-режим / 
 I've added a full-fledged online mode to my game
 
+Огромный открытый мир и разные измерения (включая мир в стиле Minecraft), куда можно попасть через порталы.
+Множество интересных квестов для совместного прохождения
+A vast open world and various dimensions (including one with a Minecraft-style aesthetic), accessible via portals.
+Plus, engaging quests designed for cooperative play.
+
 ![Image description](12.webp)
 
 ![Image description](13.webp)
+
+https://mega.nz/file/2mABBZgb#TgGxgm_zG3b5N6j4TIzVLJgHvJNwGl39VMbTs_jggbY Download
+
+Сделал отдельный сервер в cmd. Запускаешь run_server.bat после build.bat, и в игру заходить не нужно. Windows-сборку здесь проверить не мог. Сервер проверил на Linux с подставным туннелем и двумя тестовыми клиентами, а в реальную сеть и на bore.pub он здесь не выходил.
+
+Мир: окно cmd само создаёт мир «Mir», без вопросов. Он сохраняется в world_Mir.dat. Имя, порт, пароль и лимит игроков меняются в server.cfg.
+Адрес: твой Radmin-адрес больше не показывается. Сервер поднимает интернет-туннель bore и выводит в рамке «АДРЕС ДЛЯ ДРУЗЕЙ: bore.pub:NNNNN». Адрес также пишется в server_address.txt. Друзья выбирают «Онлайн → Подключиться» и вводят его. Если bore не заработает, сервер пробует pinggy, serveo и прямой IP.
+Тот же адрес при перезапуске: порт туннеля запоминается в tunnel_port.txt, и при следующем запуске сервер просит у bore.pub тот же порт. Если кто-то уже занял его, адрес будет другим, это зависит от bore.pub.
+Логи: чистые строки вида [12:03:11] + Vasya зашёл (онлайн: 2), - Vasya вышел и чат. IP-адреса в логе не пишутся. Команды: who показывает, кто онлайн, stop сохраняет мир и выключает сервер.
+
 
 Скачать
 https://mega.nz/file/O2pQkCxR#rRPIBWAJvx3ThdGbkz0ETJUOMAk5tnoOwsmn8Q1VG9M
