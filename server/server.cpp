@@ -56,15 +56,19 @@ static char g_addr[96], g_info[600], g_err[160]; static volatile int g_listening
 
 static int eKey(int x, int y, int z) { return (y * MD + z) * MW + x; }
 
+static std::string worldFile() {
+    std::string n; for (unsigned char ch : g_srvName) n += (isalnum(ch) || ch == '_' || ch == '-' || ch >= 128) ? (char)ch : '_';
+    return "world_" + (n.empty() ? std::string("Mir") : n) + ".dat";
+}
 static void saveWorld() {
     std::string tmp = "server_world.tmp";
     FILE* f = fopen(tmp.c_str(), "w"); if (!f) return;
     fprintf(f, "SEED %u\n", worldSeed);
     for (auto& e : edits) { int k = e.first; int x = k % MW, z = (k / MW) % MD, y = k / (MW * MD); fprintf(f, "BLK %d %d %d %d\n", x, y, z, e.second); }
-    fclose(f); remove("server_world.dat"); rename(tmp.c_str(), "server_world.dat"); dirty = false;
+    fclose(f); std::string wf = worldFile(); remove(wf.c_str()); rename(tmp.c_str(), wf.c_str()); dirty = false;
 }
 static void loadWorld() {
-    FILE* f = fopen("server_world.dat", "r");
+    FILE* f = fopen(worldFile().c_str(), "r"); if (!f) f = fopen("server_world.dat", "r");   // старый файл мира подхватываем
     if (f) {
         char line[128];
         while (fgets(line, sizeof line, f)) {
@@ -115,7 +119,7 @@ static void handle(Client* c, const std::string& line) {
         for (auto& e : edits) { int kk = e.first; char b[64]; snprintf(b, sizeof b, "BLK %d %d %d %d", kk % MW, kk / (MW * MD), (kk / MW) % MD, e.second); sendTo(c, b); }
         broadcast("JOIN " + std::to_string(c->id) + " " + c->name, c);
         sendTo(c, "SYS " + (g_srvName.empty() ? std::string() : "Сервер «" + g_srvName + "». ") + "Добро пожаловать, " + c->name + "! Игроков онлайн: " + std::to_string(onlineCount()) + ". Чат: клавиша T.");
-        LOG("+ %s (id %d) с %s, онлайн: %d", c->name.c_str(), c->id, c->ip.c_str(), onlineCount());
+        LOG("+ %s зашёл   (онлайн: %d)", c->name.c_str(), onlineCount());
         return;
     }
     if (k == "PING") { sendTo(c, "PONG"); }
@@ -173,10 +177,20 @@ static void setInfo(const std::string& s);
 static volatile int g_vpnPrimary = 0;
 static void setInfoRaw(const std::string& s) { setStr(g_info, sizeof g_info, s); }
 static void setInfo(const std::string& s) { if (!g_vpnPrimary) setInfoRaw(s); }
+static bool embeddedMode0 = false;   // true = сервер внутри игры
+static void printBanner(const std::string& a, const char* via);
 static void setAddr(const std::string& a, const char* via) {
+    if (!embeddedMode0) { setStr(g_addr, sizeof g_addr, a); g_addrReady = 1; printBanner(a, via); return; }
     if (g_vpnPrimary) { setStr(g_alt, sizeof g_alt, std::string("Дополнительно, без VPN (") + via + "): " + a); printf("\n >>> Доп. адрес (%s): %s <<<\n", via, a.c_str()); fflush(stdout); return; }
     setStr(g_addr, sizeof g_addr, a); g_addrReady = 1; setInfo("");
     printf("\n >>> АДРЕС (%s): %s <<<\n Дайте его друзьям: «Подключиться» -> ввести этот адрес.\n", via, a.c_str()); fflush(stdout);
+}
+
+static void printBanner(const std::string& a, const char* via) {
+    std::string v = via; if (v == "bore") v = "интернет-туннель bore.pub, адрес сохраняется между запусками";
+    printf("\n==============================================\n  Сервер «%s» запущен\n\n  АДРЕС ДЛЯ ДРУЗЕЙ:  %s\n  (%s)\n\n  Друзья: игра -> Онлайн -> Подключиться -> этот адрес.\n  Заходить в игру самому не нужно.\n==============================================\n  Команды: who - кто онлайн, stop - выключить\n\n", g_srvName.c_str(), a.c_str(), v.c_str());
+    if (FILE* f = fopen("server_address.txt", "w")) { fprintf(f, "%s\n", a.c_str()); fclose(f); }
+    fflush(stdout);
 }
 
 static std::string readFile(const char* path, size_t cap = 60000) {
@@ -285,6 +299,7 @@ static std::string lastLine(const char* log) {
 }
 
 static std::string why;   // причины отказов по каждому туннелю
+static bool embeddedMode = false;
 static bool tryBore(int port) {
     if (!fileExists("bore.exe")
 #ifndef _WIN32
@@ -306,9 +321,15 @@ static bool tryBore(int port) {
 #else
         std::string cmd = "bore local " + std::to_string(port) + " --to bore.pub";
 #endif
+        int wantPort = (!embeddedMode && attempt == 1) ? atoi(readFile("tunnel_port.txt", 16).c_str()) : 0;   // тот же адрес, что и в прошлый раз
+        if (wantPort >= 1024 && wantPort < 65536) cmd += " --port " + std::to_string(wantPort);
         if (!startTunnelProc(cmd, "bore.log")) continue;
         std::string a = waitForAddr("bore.log", parseBore, 20);
-        if (!a.empty()) { g_tunnel = 1; setAddr(a, "bore"); return true; }
+        if (!a.empty()) {
+            g_tunnel = 1;
+            if (!embeddedMode) { if (FILE* pf = fopen("tunnel_port.txt", "w")) { fprintf(pf, "%d\n", atoi(a.c_str() + a.find(':') + 1)); fclose(pf); } }   // запомнить порт
+            setAddr(a, "bore"); return true;
+        }
         killTunnel();
     }
     why += "bore: " + (lastLine("bore.log").empty() ? std::string("нет ответа") : lastLine("bore.log")) + "; ";
@@ -350,9 +371,33 @@ static std::string vpnAddr(int port, std::string* lanOut) {
     return vpn.empty() ? "" : vpn + ":" + std::to_string(port);
 }
 
+// Отдельный сервер (cmd): интернет-адрес без VPN. Туннель (bore, порт запоминается) -> pinggy -> serveo -> прямой IP (UPnP).
+static void dedicatedAccess(int port) {
+    why.clear(); std::string lan, vpn = vpnAddr(port, &lan);
+    const std::string P = std::to_string(port);
+    const std::string sshBase = "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=" NULDEV " -o ServerAliveInterval=20 -o ExitOnForwardFailure=yes -o ConnectTimeout=12 -o LogLevel=ERROR -tt ";
+    bool ok = running && tryBore(port);
+    if (!ok && running) ok = trySsh(port, "pinggy.io", sshBase + "-p 443 -R0:localhost:" + P + " tcp@a.pinggy.io", "pinggy.log", parsePinggy, 25);
+    if (!ok && running) ok = trySsh(port, "serveo.net", sshBase + "-R " + P + ":localhost:" + P + " serveo.net", "serveo.log", parseServeo, 20);
+    if (!ok && running) {
+        autonet::Upnp u = autonet::discover(); std::string pub = autonet::publicIp(); bool opened = u.found && autonet::openPort(u, port);
+        g_upnp = u; g_opened = opened ? 1 : 0;
+        bool grey = (!u.extIp.empty() && autonet::isPrivateIp(u.extIp)) || (!u.extIp.empty() && !pub.empty() && u.extIp != pub);
+        if (opened && !grey && !pub.empty()) { setAddr(pub + ":" + P, "прямой IP, порт открыт автоматически"); ok = true; }
+    }
+    if (!ok && running) {
+        printf("\n[!] Интернет-адрес получить не удалось. %s\n", why.c_str());
+        if (!vpn.empty()) printf("    Через VPN (друзья в вашей Radmin/Hamachi сети): %s\n", vpn.c_str());
+        else if (!lan.empty()) printf("    В одной Wi-Fi/LAN сети: %s\n", lan.c_str());
+        printf("    Сервер при этом работает, порт %d открыт для подключений.\n\n", port); fflush(stdout);
+    }
+    g_accessDone = 1;
+}
+
 // Определить, как друзьям зайти. Для встроенного сервера: прямой IP -> bore -> pinggy -> serveo -> VPN.
 static void setupAccess(int port, bool embedded) {
-    g_addrReady = 0; g_tunnel = 0; setStr(g_alt, sizeof g_alt, ""); why.clear();
+    if (!embedded) { dedicatedAccess(port); return; }
+    g_addrReady = 0; g_tunnel = 0; setStr(g_alt, sizeof g_alt, ""); why.clear(); embeddedMode = embedded;
     std::string lan, vpn = vpnAddr(port, &lan);
     if (!vpn.empty()) setStr(g_alt, sizeof g_alt, "Radmin/Hamachi/Tailscale (друзья в той же VPN-сети): " + vpn);
     else if (!lan.empty()) setStr(g_alt, sizeof g_alt, "В одной Wi-Fi/LAN сети: " + lan);
@@ -415,12 +460,22 @@ static void setupAccess(int port, bool embedded) {
 static void accessThread(int port) { setupAccess(port, true); g_accRunning = false; }
 static void accessThreadDed(int port) { setupAccess(port, false); g_accRunning = false; }
 
+static volatile int g_cmd = 0;
+static void cmdThread(int) {
+    char l[64];
+    while (fgets(l, sizeof l, stdin)) {
+        std::string c = l; while (!c.empty() && (c.back() == '\n' || c.back() == '\r' || c.back() == ' ')) c.pop_back();
+        for (auto& ch : c) ch = (char)tolower((unsigned char)ch);
+        if (c == "who" || c == "list") g_cmd = 1; else if (c == "stop" || c == "exit" || c == "quit") g_cmd = 2; else if (!c.empty()) g_cmd = 3;
+    }
+}
 static int serverMain(int port, bool embedded) {
+    embeddedMode0 = embedded; embeddedMode = embedded;
     running = true; g_tunnel = 0; g_listening = 0; g_accessDone = 0; g_opened = 0; g_addrReady = 0; g_forceTunnel = 0; g_addr[0] = 0; g_info[0] = 0; g_err[0] = 0; g_alt[0] = 0;
     if (port <= 0 || port > 65535) port = 7777;
     if (maxPlayers < 1) maxPlayers = 1;
     if (maxPlayers > 200) maxPlayers = 200;
-    sock_init(); if (!embedded) { signal(SIGINT, onSig); signal(SIGTERM, onSig); }
+    sock_init(); if (!embedded) { signal(SIGINT, onSig); signal(SIGTERM, onSig); spawn(cmdThread, 0); }
     loadWorld();
 
     sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
@@ -428,14 +483,15 @@ static int serverMain(int port, bool embedded) {
     struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons((unsigned short)port);
     if (bind(ls, (struct sockaddr*)&a, sizeof a) != 0 || listen(ls, 64) != 0) { snprintf(g_err, sizeof g_err, "Не удалось занять порт %d (уже запущен другой сервер?)", port); printf("%s\n", g_err); sock_close(ls); return 1; }
     sock_nonblock(ls);
-    printf("==============================================\n NightWatch PSX server\n порт: %d   пароль: %s   макс. игроков: %d\n мир (seed): %u, сохранённых правок блоков: %d\n Остановить: Ctrl+C или закрыть окно\n==============================================\n",
-           port, password.empty() ? "(нет)" : "задан", maxPlayers, worldSeed, (int)edits.size());
+    if (embedded) printf("NightWatch PSX server: порт %d, мир (seed) %u\n", port, worldSeed);
+    else printf("==============================================\n  NightWatch PSX · сервер «%s»\n  порт %d · пароль: %s · макс. игроков: %d\n  мир «%s»: %s\n==============================================\n",
+                g_srvName.c_str(), port, password.empty() ? "нет" : "есть", maxPlayers, g_srvName.c_str(), edits.empty() ? "новый" : ("загружен, правок блоков: " + std::to_string(edits.size())).c_str());
     fflush(stdout);
     lastSave = now();
 
     g_listening = 1;
     if (embedded) { g_accRunning = true; g_accTh = spawn(accessThread, port); }        // в фоне, чтобы не задерживать игроков
-    else { printf("\n Настраиваю доступ из интернета (5-15 секунд), игроки уже могут подключаться...\n"); fflush(stdout); g_accRunning = true; g_accTh = spawn(accessThreadDed, port); }
+    else { printf("\n  Получаю интернет-адрес (5-20 секунд)...\n"); fflush(stdout); g_accRunning = true; g_accTh = spawn(accessThreadDed, port); }
 
     while (running) {
         fd_set rf, wf; FD_ZERO(&rf); FD_ZERO(&wf); FD_SET(ls, &rf); int mx = (int)ls;
@@ -484,9 +540,15 @@ static int serverMain(int port, bool embedded) {
                 // дать досылать последнее сообщение (ERR), если успели
                 if (!c->tx.empty()) { send(c->s, c->tx.data(), (int)c->tx.size(), SOCK_NOSIGNAL); }
                 sock_close(c->s); clients.erase(clients.begin() + i);
-                if (c->ok) { broadcast("LEAVE " + std::to_string(c->id)); LOG("- %s вышел, онлайн: %d", c->name.c_str(), onlineCount()); }
+                if (c->ok) { broadcast("LEAVE " + std::to_string(c->id)); LOG("- %s вышел   (онлайн: %d)", c->name.c_str(), onlineCount()); }
                 delete c;
             } else i++;
+        }
+        if (g_cmd) {
+            int cm = g_cmd; g_cmd = 0;
+            if (cm == 1) { std::string l; for (auto* o : clients) if (o->ok) l += (l.empty() ? "" : ", ") + o->name; printf("  Онлайн (%d): %s\n", onlineCount(), l.empty() ? "никого" : l.c_str()); fflush(stdout); }
+            else if (cm == 2) running = false;
+            else { printf("  Команды: who - кто онлайн, stop - выключить\n"); fflush(stdout); }
         }
         if (dirty && t - lastSave > 15.0) { saveWorld(); lastSave = t; }
     }
@@ -530,6 +592,7 @@ int main(int argc, char** argv) {
         char l[128]; while (fgets(l, sizeof l, f)) { int v; char s[96]; if (sscanf(l, "port=%d", &v) == 1) port = v; else if (sscanf(l, "max=%d", &v) == 1) maxPlayers = v; else if (sscanf(l, "password=%95s", s) == 1) password = s; else if (sscanf(l, "name=%95[^\r\n]", s) == 1) g_srvName = s; }
         fclose(f);
     }
+    if (g_srvName.empty()) g_srvName = "Mir";
     if (argc > 1) port = atoi(argv[1]);
     if (argc > 2) password = argv[2];
     return serverMain(port, false);
