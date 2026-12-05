@@ -183,6 +183,6 @@ libs/raylib/         raylib 5.5 (zlib license)
 • Инвентарь и хранилища. Полноценный инвентарь героя и ящики (сундуки), куда можно складывать добытые ресурсы и вещи.
 Фактически внутри игры появится полноценная песочница, где можно жить, строиться, крафтить и выживать как в классическом Minecraft.
 
-https://mega.nz/file/rq4C0boD#sMci4PpnOXe-C_Voo1JyYIuTrCS4f4Bv7aeo8efV-0s
+https://mega.nz/file/j3oH1D7Y#8-6k-OvCWBJnb10XGCxKTA9oz-s42oz1A4g2v4G91Q0
 
 
